@@ -326,9 +326,72 @@ fn data_writer_copies_iso_file() {
     use flintusk_image::{Fat32DataWriter, IsoEntry, copy_iso_file};
     use std::io::{Cursor, Seek};
 
+    let payload: Vec<u8> = (0..(2 * 64 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
+    let (iso, start) = iso_fixture(&payload);
+
+    for capacity in [0, payload.len() as u64] {
+        let mut source = Cursor::new(&iso);
+        source.set_position(123);
+        let entry = IsoEntry {
+            name: "BOOTX64.EFI;1".into(),
+            offset_bytes: start,
+            size_bytes: capacity,
+            is_dir: false,
+        };
+        let mut file = fixture(2 * SECTOR + capacity);
+        let mut writer = Fat32DataWriter::new(&file, SECTOR, capacity).unwrap();
+        assert_eq!(
+            copy_iso_file(&mut source, &entry, &mut writer).unwrap(),
+            capacity
+        );
+        assert_eq!(source.stream_position().unwrap(), 123);
+        assert_eq!(read_at(&mut file, 0, 512), vec![0xa5; 512]);
+        assert_eq!(
+            read_at(&mut file, SECTOR, capacity as usize),
+            payload[..capacity as usize]
+        );
+        assert_eq!(read_at(&mut file, SECTOR + capacity, 512), vec![0xa5; 512]);
+        assert_eq!(file.metadata().unwrap().len(), 2 * SECTOR + capacity);
+    }
+}
+
+#[test]
+fn data_writer_rejects_iso_file_overflow_after_first_chunk() {
+    use flintusk_image::{Fat32DataWriter, IsoEntry, copy_iso_file};
+    use std::io::{Cursor, Seek};
+
+    let capacity = 65_536;
+    let payload: Vec<u8> = (0..65_537).map(|i| (i % 251) as u8).collect();
+    let (iso, start) = iso_fixture(&payload);
+    let mut source = Cursor::new(&iso);
+    source.set_position(123);
+    let entry = IsoEntry {
+        name: "BOOTX64.EFI;1".into(),
+        offset_bytes: start,
+        size_bytes: payload.len() as u64,
+        is_dir: false,
+    };
+    let mut file = fixture(2 * SECTOR + capacity);
+    let mut writer = Fat32DataWriter::new(&file, SECTOR, capacity).unwrap();
+    assert_eq!(
+        copy_iso_file(&mut source, &entry, &mut writer)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(source.stream_position().unwrap(), 123);
+    assert_eq!(read_at(&mut file, 0, 512), vec![0xa5; 512]);
+    assert_eq!(
+        read_at(&mut file, SECTOR, capacity as usize),
+        payload[..capacity as usize]
+    );
+    assert_eq!(read_at(&mut file, SECTOR + capacity, 512), vec![0xa5; 512]);
+    assert_eq!(file.metadata().unwrap().len(), 2 * SECTOR + capacity);
+}
+
+fn iso_fixture(payload: &[u8]) -> (Vec<u8>, u64) {
     const ISO_SECTOR: usize = 2048;
     let start = 19 * ISO_SECTOR;
-    let payload: Vec<u8> = (0..(2 * 64 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
     let sectors = (start + payload.len()).div_ceil(ISO_SECTOR);
     let mut iso = vec![0; sectors * ISO_SECTOR];
     let pvd = &mut iso[16 * ISO_SECTOR..17 * ISO_SECTOR];
@@ -349,32 +412,8 @@ fn data_writer_copies_iso_file() {
     root[28..32].copy_from_slice(&[1, 0, 0, 1]);
     root[32] = 1;
     iso[17 * ISO_SECTOR..17 * ISO_SECTOR + 7].copy_from_slice(b"\xffCD001\x01");
-    iso[start..start + payload.len()].copy_from_slice(&payload);
-
-    for capacity in [0, payload.len() as u64] {
-        let mut source = Cursor::new(&iso);
-        source.set_position(123);
-        let entry = IsoEntry {
-            name: "BOOTX64.EFI;1".into(),
-            offset_bytes: start as u64,
-            size_bytes: capacity,
-            is_dir: false,
-        };
-        let mut file = fixture(2 * SECTOR + capacity);
-        let mut writer = Fat32DataWriter::new(&file, SECTOR, capacity).unwrap();
-        assert_eq!(
-            copy_iso_file(&mut source, &entry, &mut writer).unwrap(),
-            capacity
-        );
-        assert_eq!(source.stream_position().unwrap(), 123);
-        assert_eq!(read_at(&mut file, 0, 512), vec![0xa5; 512]);
-        assert_eq!(
-            read_at(&mut file, SECTOR, capacity as usize),
-            payload[..capacity as usize]
-        );
-        assert_eq!(read_at(&mut file, SECTOR + capacity, 512), vec![0xa5; 512]);
-        assert_eq!(file.metadata().unwrap().len(), 2 * SECTOR + capacity);
-    }
+    iso[start..start + payload.len()].copy_from_slice(payload);
+    (iso, start as u64)
 }
 
 #[test]
