@@ -162,6 +162,39 @@ fn gpt_invalid_capacities() {
 }
 
 #[test]
+fn gpt_rejects_zero_disk_guid() {
+    use flintusk_image::build_gpt;
+    assert_eq!(
+        build_gpt(MIN_GPT_SECTORS * SECTOR, [0; 16], PARTITION_GUID)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn gpt_rejects_zero_partition_guid() {
+    use flintusk_image::build_gpt;
+    assert_eq!(
+        build_gpt(MIN_GPT_SECTORS * SECTOR, DISK_GUID, [0; 16])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn gpt_rejects_both_zero_guids() {
+    use flintusk_image::build_gpt;
+    assert_eq!(
+        build_gpt(MIN_GPT_SECTORS * SECTOR, [0; 16], [0; 16])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
+#[test]
 fn gpt_large_capacity_saturates_protective_mbr() {
     use flintusk_image::build_gpt;
     let sectors = u64::MAX / SECTOR;

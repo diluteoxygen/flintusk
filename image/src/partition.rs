@@ -56,7 +56,7 @@ pub struct GptLayout {
 
 /// Build GPT metadata for one EFI System Partition starting at 1 MiB and
 /// ending at the last usable LBA. Capacity is in bytes, with 512-byte sectors.
-/// Supply GUIDs in GPT on-disk byte order (the first three fields little-endian).
+/// Supply nonzero GUIDs in GPT on-disk byte order (the first three fields little-endian).
 /// The backup header immediately follows the backup array.
 pub fn build_gpt(
     capacity: u64,
@@ -70,6 +70,12 @@ pub fn build_gpt(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "capacity must be sector-aligned and fit GPT metadata and partition",
+        ));
+    }
+    if disk_guid == [0; 16] || partition_guid == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "disk and partition GUIDs must be nonzero",
         ));
     }
     let backup_header_lba = sectors - 1;
