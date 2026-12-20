@@ -383,17 +383,64 @@ pub fn create_fat32_root_entry(
     let directory = &mut buffer[..cluster_bytes as usize];
     read_exact_at(file, directory, root)?;
     let slot = root_entry_slot(directory, &name, first)?;
+    let entry = short_entry(&name, 0x20, first, size);
+    publish_root_entry(file, root, directory, slot, &entry)
+}
+
+fn short_entry(name: &[u8; 11], attributes: u8, first: u32, size: u32) -> [u8; 32] {
     let mut entry = [0; 32];
-    entry[..11].copy_from_slice(&name);
-    entry[11] = 0x20;
+    entry[..11].copy_from_slice(name);
+    entry[11] = attributes;
     entry[20..22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
     entry[26..28].copy_from_slice(&(first as u16).to_le_bytes());
     entry[28..32].copy_from_slice(&size.to_le_bytes());
+    entry
+}
+
+fn publish_root_entry(
+    file: &File,
+    root: u64,
+    directory: &[u8],
+    slot: usize,
+    entry: &[u8; 32],
+) -> io::Result<()> {
     // Preserve the end marker when consuming an unused slot with stale data after it.
     if directory[slot] == 0 && directory.get(slot + 32).is_some_and(|&byte| byte != 0) {
         write_all_at(file, &[0], &mut (root + slot as u64 + 32))?;
     }
-    write_all_at(file, &entry, &mut (root + slot as u64))
+    write_all_at(file, entry, &mut (root + slot as u64))
+}
+
+/// Create an empty directory in the single-cluster root of a partition made
+/// by format_fat32, using an uppercase ASCII 8.3 name. The caller must
+/// exclusively control file contents, length and access flags. The child cluster
+/// is initialized before the root entry is written. On a write error, reformat
+/// before continuing. Positional I/O may move the shared cursor on Windows.
+pub fn create_fat32_root_directory(
+    file: &File,
+    offset: u64,
+    capacity: u64,
+    name: &str,
+) -> io::Result<()> {
+    let name = short_name(name)?;
+    let (layout, _) = checked_partition(file, offset, capacity)?;
+    let cluster_bytes = usize::from(layout.sectors_per_cluster) * 512;
+    let root = offset + u64::from(layout.first_data_sector) * SECTOR_SIZE;
+    let mut directory = [0; 32 * 1024];
+    let directory = &mut directory[..cluster_bytes];
+    read_exact_at(file, directory, root)?;
+    let slot = root_entry_slot(directory, &name, 0)?;
+
+    let chain =
+        allocate_fat32(file, offset, capacity, cluster_bytes as u64)?.expect("nonempty allocation");
+    let mut child = [0; 32 * 1024];
+    child[..32].copy_from_slice(&short_entry(b".          ", 0x10, chain.first_cluster, 0));
+    // FAT encodes the root parent as cluster zero, even on FAT32.
+    child[32..64].copy_from_slice(&short_entry(b"..         ", 0x10, 0, 0));
+    let mut position = chain.data_offset;
+    write_all_at(file, &child[..cluster_bytes], &mut position)?;
+    let entry = short_entry(&name, 0x10, chain.first_cluster, 0);
+    publish_root_entry(file, root, directory, slot, &entry)
 }
 
 fn root_entry_slot(directory: &[u8], name: &[u8; 11], first: u32) -> io::Result<usize> {
