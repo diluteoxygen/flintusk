@@ -60,18 +60,22 @@ fn size() {
     let empty = fixtures.0.join("empty.raw");
     fs::write(&empty, b"").unwrap();
     let missing = fixtures.0.join("missing.raw");
-    for path in [&empty, &missing] {
+    let missing_error = missing.metadata().unwrap_err();
+    assert_eq!(missing_error.kind(), std::io::ErrorKind::NotFound);
+    let missing_message = missing_error.to_string();
+    for (path, message) in [(&empty, "image is empty"), (&missing, &missing_message)] {
         let output = run([OsStr::new("size"), path.as_os_str()]);
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        let prefix = format!("{}: ", path.display());
-        assert!(stderr.starts_with(&prefix));
-        assert!(!stderr[prefix.len()..].trim().is_empty());
-        if path == &empty {
-            assert_eq!(stderr, format!("{prefix}image is empty\n"));
-        }
+        assert_eq!(
+            output.stderr,
+            format!("{}: {message}\n", path.display()).as_bytes()
+        );
     }
+
+    let directory = fixtures.0.clone();
+    drop(fixtures);
+    assert!(!directory.try_exists().unwrap());
 }
 
 #[test]
