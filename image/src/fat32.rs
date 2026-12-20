@@ -1,5 +1,9 @@
 use std::fs::File;
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 
 const SECTOR_SIZE: u64 = 512;
 const RESERVED_SECTORS: u16 = 32;
@@ -78,6 +82,10 @@ fn too_small() -> io::Error {
 /// Format a sector-aligned partition within an existing regular file.
 /// Offsets and capacity are in bytes. Only filesystem metadata and the root
 /// cluster are initialized. Invalid geometry is rejected before any writes.
+/// The caller must ensure exclusive access to the file contents and length and
+/// prevent changes to handle access flags throughout formatting. Positional writes
+/// tolerate concurrent cursor movement through cloned handles, but on Windows may
+/// also change the shared cursor.
 pub fn format_fat32(file: &mut File, offset: u64, capacity: u64) -> io::Result<Fat32Layout> {
     let layout = fat32_layout(capacity)?;
     let metadata = file.metadata()?;
@@ -124,8 +132,8 @@ pub fn format_fat32(file: &mut File, offset: u64, capacity: u64) -> io::Result<F
         reserved[start..start + 512].copy_from_slice(&boot);
         reserved[start + 512..start + 1024].copy_from_slice(&info);
     }
-    file.seek(SeekFrom::Start(offset))?;
-    file.write_all(&reserved)?;
+    let mut position = offset;
+    write_all_at(file, &reserved, &mut position)?;
 
     let mut first_fat_sector = [0; 512];
     first_fat_sector[..4].copy_from_slice(&0x0fff_fff8u32.to_le_bytes());
@@ -133,16 +141,42 @@ pub fn format_fat32(file: &mut File, offset: u64, capacity: u64) -> io::Result<F
     first_fat_sector[8..12].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
     let zeros = [0; 32 * 1024];
     for _ in 0..layout.fat_count {
-        file.write_all(&first_fat_sector)?;
+        write_all_at(file, &first_fat_sector, &mut position)?;
         let mut remaining = u64::from(layout.sectors_per_fat - 1) * SECTOR_SIZE;
         while remaining > 0 {
             let chunk = remaining.min(zeros.len() as u64) as usize;
-            file.write_all(&zeros[..chunk])?;
+            write_all_at(file, &zeros[..chunk], &mut position)?;
             remaining -= chunk as u64;
         }
     }
-    file.write_all(&zeros[..usize::from(layout.sectors_per_cluster) * 512])?;
+    write_all_at(
+        file,
+        &zeros[..usize::from(layout.sectors_per_cluster) * 512],
+        &mut position,
+    )?;
     Ok(layout)
+}
+
+fn write_all_at(file: &File, mut bytes: &[u8], position: &mut u64) -> io::Result<()> {
+    position
+        .checked_add(bytes.len() as u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file write offset overflow"))?;
+    while !bytes.is_empty() {
+        #[cfg(unix)]
+        let result = file.write_at(bytes, *position);
+        #[cfg(windows)]
+        let result = file.seek_write(bytes, *position);
+        match result {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => {
+                *position += written as u64;
+                bytes = &bytes[written..];
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

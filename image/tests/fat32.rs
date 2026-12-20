@@ -84,12 +84,45 @@ fn cluster_limit_changes_cluster_size() {
 
 #[test]
 fn formats_minimum_partition() {
+    assert_formatted_partition(false);
+}
+
+#[test]
+fn formats_with_shared_cursor_interference() {
+    assert_formatted_partition(true);
+}
+
+fn assert_formatted_partition(interfere: bool) {
     use flintusk_image::format_fat32;
+    use std::io::{Seek, SeekFrom};
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let offset = 2048 * SECTOR;
     let capacity = MIN_SECTORS * SECTOR;
     let mut file = fixture(offset + capacity + SECTOR);
-    let layout = format_fat32(&mut file, offset, capacity).unwrap();
+    let layout = if interfere {
+        let mut clone = file.try_clone().unwrap();
+        let ready = Barrier::new(2);
+        let finished = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                clone.seek(SeekFrom::Start(0)).unwrap();
+                ready.wait();
+                while !finished.load(Ordering::Relaxed) {
+                    clone.seek(SeekFrom::Start(0)).unwrap();
+                    clone.seek(SeekFrom::End(0)).unwrap();
+                }
+            });
+            ready.wait();
+            let result = format_fat32(&mut file, offset, capacity);
+            finished.store(true, Ordering::Relaxed);
+            result
+        })
+    } else {
+        format_fat32(&mut file, offset, capacity)
+    }
+    .unwrap();
     assert_eq!(layout, fat32_layout(capacity).unwrap());
 
     let boot = read_at(&mut file, offset, 512);
