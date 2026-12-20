@@ -595,3 +595,103 @@ fn subdirectory_limits() {
         }
     }
 }
+
+fn content_fixture() -> Vec<u8> {
+    let mut bytes = root_fixture();
+    bytes[21 * SECTOR..21 * SECTOR + 13].copy_from_slice(b"hello, world!");
+    bytes[21 * SECTOR + 13..22 * SECTOR].fill(0xee);
+    bytes[22 * SECTOR..].fill(0xff);
+    bytes.resize(25 * SECTOR, 0xaa);
+    both32(&mut bytes[16 * SECTOR + 80..16 * SECTOR + 88], 25);
+    let mut offset = 19 * SECTOR + record(b"INSTALL.WIM;1", 22, 4096, 0).len();
+    for entry in [
+        record(b"NEXT.TXT;1", 24, 16, 0),
+        record(b"EMPTY.TXT;1", 25, 0, 0),
+    ] {
+        bytes[offset..offset + entry.len()].copy_from_slice(&entry);
+        offset += entry.len();
+    }
+    bytes
+}
+
+#[test]
+fn file_reads_are_bounded_and_preserve_position() {
+    use flintusk_image::{read_iso_file, read_iso_root};
+    let mut source = file(&content_fixture());
+    let entries = read_iso_root(&mut source).unwrap();
+    source.seek(SeekFrom::Start(123)).unwrap();
+    for (index, offset, capacity, expected) in [
+        (1, 0, 5, b"hello".as_slice()),
+        (1, 5, 16, b", world!"),
+        (1, 12, 16, b"!"),
+        (1, 13, 16, b""),
+        (1, u64::MAX, 16, b""),
+        (1, 0, 0, b""),
+        (2, 2047, 3, &[0xff; 3]),
+        (2, 4095, 16, &[0xff]),
+        (3, 0, 16, &[0xaa; 16]),
+        (4, 0, 16, b""),
+    ] {
+        let mut buffer = [0x55; 16];
+        let count = read_iso_file(
+            &mut source,
+            &entries[index],
+            offset,
+            &mut buffer[..capacity],
+        )
+        .unwrap();
+        assert_eq!(count, expected.len());
+        assert_eq!(&buffer[..count], expected);
+        assert_eq!(&buffer[count..], vec![0x55; 16 - count]);
+        assert_eq!(source.stream_position().unwrap(), 123);
+    }
+}
+
+#[test]
+fn file_reads_reject_invalid_extents_and_truncation() {
+    use flintusk_image::{read_iso_file, read_iso_root};
+    use std::io::ErrorKind::InvalidData;
+    let bytes = content_fixture();
+    let mut source = file(&bytes);
+    let entries = read_iso_root(&mut source).unwrap();
+    source.seek(SeekFrom::Start(123)).unwrap();
+    let mut buffer = [0x55; 16];
+    assert_eq!(
+        read_iso_file(&mut source, &entries[0], 0, &mut buffer)
+            .unwrap_err()
+            .kind(),
+        InvalidData
+    );
+    assert_eq!(source.stream_position().unwrap(), 123);
+    for (offset, size) in [
+        (21 * 2048 + 1, 13),
+        (25 * 2048, 1),
+        (26 * 2048, 0),
+        (u64::MAX - 2047, 2048),
+        (21 * 2048, u64::MAX),
+    ] {
+        let mut entry = entries[1].clone();
+        entry.offset_bytes = offset;
+        entry.size_bytes = size;
+        assert_eq!(
+            read_iso_file(&mut source, &entry, u64::MAX, &mut [])
+                .unwrap_err()
+                .kind(),
+            InvalidData
+        );
+        assert_eq!(source.stream_position().unwrap(), 123);
+    }
+    // Trailing bytes outside the declared volume cannot satisfy an extent.
+    let mut trailing = bytes.clone();
+    trailing.resize(26 * SECTOR, 0);
+    let mut source = file(&trailing);
+    let mut entry = entries[3].clone();
+    entry.size_bytes = SECTOR as u64 + 1;
+    source.seek(SeekFrom::Start(123)).unwrap();
+    assert!(read_iso_file(&mut source, &entry, 0, &mut buffer).is_err());
+    assert_eq!(source.stream_position().unwrap(), 123);
+    let mut source = file(&bytes[..21 * SECTOR + 12]);
+    source.seek(SeekFrom::Start(123)).unwrap();
+    assert!(read_iso_file(&mut source, &entries[1], 0, &mut buffer).is_err());
+    assert_eq!(source.stream_position().unwrap(), 123);
+}

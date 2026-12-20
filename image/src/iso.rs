@@ -140,6 +140,44 @@ pub fn read_iso_directory<R: Read + Seek>(
     result
 }
 
+/// Read up to `buffer.len()` bytes from a file entry in the same primary ISO volume.
+/// The offset is relative to the file. Returns zero at or beyond EOF.
+/// Rejects directories and invalid extents, even for an empty read.
+/// Restores the original stream position on success or error.
+pub fn read_iso_file<R: Read + Seek>(
+    source: &mut R,
+    entry: &IsoEntry,
+    offset: u64,
+    buffer: &mut [u8],
+) -> io::Result<usize> {
+    let position = source.stream_position()?;
+    let result = (|| {
+        let (volume_size, _) = parse_volume(source)?;
+        if entry.is_dir {
+            return Err(invalid("expected an ISO file"));
+        }
+        if !entry.offset_bytes.is_multiple_of(SECTOR)
+            || entry
+                .offset_bytes
+                .checked_add(entry.size_bytes)
+                .is_none_or(|end| end > volume_size)
+        {
+            return Err(invalid("invalid ISO file extent"));
+        }
+        let len = entry
+            .size_bytes
+            .saturating_sub(offset)
+            .min(buffer.len() as u64) as usize;
+        if len != 0 {
+            source.seek(SeekFrom::Start(entry.offset_bytes + offset))?;
+            source.read_exact(&mut buffer[..len])?;
+        }
+        Ok(len)
+    })();
+    source.seek(SeekFrom::Start(position))?;
+    result
+}
+
 fn both32(field: &[u8]) -> io::Result<u32> {
     let little = u32::from_le_bytes(field[..4].try_into().unwrap());
     let big = u32::from_be_bytes(field[4..8].try_into().unwrap());
