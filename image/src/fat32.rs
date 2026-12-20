@@ -448,25 +448,47 @@ pub fn create_fat32_directory(
             "invalid FAT32 parent directory",
         )
     };
-    if parent < 2 || parent >= layout.cluster_count + 2 - free {
+    let allocated_end = layout.cluster_count + 2 - free;
+    if parent < 2 || parent >= allocated_end {
         return Err(invalid());
     }
 
-    let mut directory = [0; 32 * 1024];
-    let directory = &mut directory[..cluster_bytes as usize];
+    let fat_start = offset + u64::from(layout.reserved_sectors) * SECTOR_SIZE;
+    let fat_bytes = u64::from(layout.sectors_per_fat) * SECTOR_SIZE;
+    // Allocations are contiguous and only link to the next cluster. Reject
+    // arbitrary incoming links before checking directory chain boundaries.
+    let fats = [fat_start, fat_start + fat_bytes];
+    let mut buffer = [0; 32 * 1024];
+    for fat in fats {
+        let mut cluster = 3;
+        while cluster < allocated_end {
+            let entries = (allocated_end - cluster).min((buffer.len() / 4) as u32);
+            let bytes = &mut buffer[..entries as usize * 4];
+            read_exact_at(file, bytes, fat + u64::from(cluster) * 4)?;
+            for entry in bytes.chunks_exact(4) {
+                cluster += 1;
+                if entry != 0x0fff_ffffu32.to_le_bytes()
+                    && (cluster == allocated_end || entry != cluster.to_le_bytes())
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+    }
+    let directory = &mut buffer[..cluster_bytes as usize];
     let parent_offset = root + u64::from(parent - 2) * cluster_bytes;
     read_exact_at(file, directory, parent_offset)?;
 
     // Verify the parent is reachable from the root through directory entries.
     // Sequential allocation means each non-root directory predates its children.
     let mut current = parent;
-    let fat_start = offset + u64::from(layout.reserved_sectors) * SECTOR_SIZE;
-    let fat_bytes = u64::from(layout.sectors_per_fat) * SECTOR_SIZE;
     while current != 2 {
-        for fat in [fat_start, fat_start + fat_bytes] {
-            let mut link = [0; 4];
-            read_exact_at(file, &mut link, fat + u64::from(current) * 4)?;
-            if link != 0x0fff_ffffu32.to_le_bytes() {
+        for fat in fats {
+            let mut links = [0; 8];
+            read_exact_at(file, &mut links, fat + u64::from(current - 1) * 4)?;
+            if links[..4] != 0x0fff_ffffu32.to_le_bytes()
+                || links[4..] != 0x0fff_ffffu32.to_le_bytes()
+            {
                 return Err(invalid());
             }
         }
