@@ -19,7 +19,8 @@ pub fn build_mbr(capacity: u64) -> io::Result<[u8; 512]> {
             "capacity is outside MBR addressable partition bounds",
         ));
     }
-    let length = (sectors - u64::from(START_LBA)) as u32;
+    let partition_capacity = (sectors - u64::from(START_LBA)) * SECTOR_SIZE;
+    let length = crate::fat32_layout(partition_capacity)?.total_sectors;
     let mut mbr = [0; 512];
     let entry = &mut mbr[446..462];
     // Saturate legacy CHS fields; this partition is addressed by LBA.

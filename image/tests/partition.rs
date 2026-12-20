@@ -3,6 +3,7 @@ use std::io::{ErrorKind, Read, Seek, Write};
 
 const SECTOR: u64 = 512;
 const START: u64 = 2048;
+const MIN_FAT32_SECTORS: u64 = 32 + 2 * 512 + 65_525;
 const MAX_SECTORS: u64 = u32::MAX as u64 + 1;
 
 fn fixture(capacity: u64) -> [u8; 512] {
@@ -34,8 +35,26 @@ fn fat32_lba_partition() {
 
 #[test]
 fn smallest_and_largest_layouts() {
-    assert_layout(START + 1);
+    assert_layout(START + MIN_FAT32_SECTORS);
     assert_layout(MAX_SECTORS);
+}
+
+#[test]
+fn rejects_single_sector_partition() {
+    assert_eq!(
+        build_mbr((START + 1) * SECTOR).err().map(|err| err.kind()),
+        Some(ErrorKind::InvalidInput)
+    );
+}
+
+#[test]
+fn rejects_partition_one_sector_below_fat32_minimum() {
+    assert_eq!(
+        build_mbr((START + MIN_FAT32_SECTORS - 1) * SECTOR)
+            .err()
+            .map(|err| err.kind()),
+        Some(ErrorKind::InvalidInput)
+    );
 }
 
 #[test]
