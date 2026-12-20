@@ -140,6 +140,34 @@ pub fn read_iso_directory<R: Read + Seek>(
     result
 }
 
+/// Find EFI/BOOT/BOOTX64.EFI (optionally suffixed with ;1) in the primary ISO volume.
+/// Returns None if a path component is missing, or InvalidData for malformed
+/// records or unexpected entry types. Uses bounded directory reads and restores
+/// the original stream position on success or error.
+pub fn find_uefi_x64<R: Read + Seek>(source: &mut R) -> io::Result<Option<IsoEntry>> {
+    let position = source.stream_position()?;
+    let result = (|| {
+        let (volume_size, mut directory) = parse_volume(source)?;
+        for name in ["EFI", "BOOT"] {
+            let entries = parse_directory(source, &directory, volume_size)?;
+            let Some(entry) = entries.into_iter().find(|entry| entry.name == name) else {
+                return Ok(None);
+            };
+            directory = entry;
+        }
+        let entries = parse_directory(source, &directory, volume_size)?;
+        let entry = entries
+            .into_iter()
+            .find(|entry| matches!(entry.name.as_str(), "BOOTX64.EFI" | "BOOTX64.EFI;1"));
+        if entry.as_ref().is_some_and(|entry| entry.is_dir) {
+            return Err(invalid("expected an ISO file"));
+        }
+        Ok(entry)
+    })();
+    source.seek(SeekFrom::Start(position))?;
+    result
+}
+
 /// Read up to `buffer.len()` bytes from a file entry in the same primary ISO volume.
 /// The offset is relative to the file. Returns zero at or beyond EOF.
 /// Rejects directories and invalid extents, even for an empty read.

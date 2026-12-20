@@ -695,3 +695,78 @@ fn file_reads_reject_invalid_extents_and_truncation() {
     assert!(read_iso_file(&mut source, &entries[1], 0, &mut buffer).is_err());
     assert_eq!(source.stream_position().unwrap(), 123);
 }
+
+fn uefi_result(bytes: &[u8]) -> std::io::Result<Option<flintusk_image::IsoEntry>> {
+    let mut source = file(bytes);
+    let position = bytes.len() as u64 + 123;
+    source.seek(SeekFrom::Start(position)).unwrap();
+    let result = flintusk_image::find_uefi_x64(&mut source);
+    assert_eq!(source.stream_position().unwrap(), position);
+    result
+}
+
+#[test]
+fn finds_uefi_x64_with_or_without_version() {
+    for name in [b"BOOTX64.EFI".as_slice(), b"BOOTX64.EFI;1"] {
+        let mut bytes = nested_fixture();
+        let offset = 21 * SECTOR + 68;
+        bytes[offset..22 * SECTOR].fill(0);
+        let entry = record(name, 23, 12, 0);
+        bytes[offset..offset + entry.len()].copy_from_slice(&entry);
+        assert_eq!(
+            uefi_result(&bytes).unwrap(),
+            Some(flintusk_image::IsoEntry {
+                name: String::from_utf8(name.to_vec()).unwrap(),
+                offset_bytes: 23 * 2048,
+                size_bytes: 12,
+                is_dir: false,
+            })
+        );
+    }
+}
+
+#[test]
+fn missing_uefi_path_components() {
+    for block in [18, 20, 21] {
+        let mut bytes = nested_fixture();
+        bytes[block * SECTOR + 68 + 33] = b'X';
+        assert_eq!(uefi_result(&bytes).unwrap(), None);
+    }
+    let mut bytes = nested_fixture();
+    bytes[21 * SECTOR + 68 + 33 + 12] = b'2';
+    assert_eq!(uefi_result(&bytes).unwrap(), None);
+}
+
+#[test]
+fn invalid_uefi_path_entry_types() {
+    for (block, flags) in [(18, 0), (20, 0), (21, 2)] {
+        let mut bytes = nested_fixture();
+        bytes[block * SECTOR + 68 + 25] = flags;
+        assert_eq!(
+            uefi_result(&bytes).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+}
+
+#[test]
+fn invalid_uefi_path_extents() {
+    for block in [18, 20, 21] {
+        let mut bytes = nested_fixture();
+        let offset = block * SECTOR + 68;
+        both32(&mut bytes[offset + 2..offset + 10], 24);
+        assert_eq!(
+            uefi_result(&bytes).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+    for block in [18, 20] {
+        let mut bytes = nested_fixture();
+        let offset = block * SECTOR + 68;
+        both32(&mut bytes[offset + 10..offset + 18], 0);
+        assert_eq!(
+            uefi_result(&bytes).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+}
