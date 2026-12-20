@@ -11,7 +11,23 @@ pub enum IsoLayout {
     NotIso,
 }
 
+/// Detect an ISO image's layout from its volume descriptors and partition metadata.
+///
+/// A populated protective MBR entry requires a primary GPT header and partition
+/// array with valid checksums and in-image bounds. GPT validation is limited to
+/// primary metadata integrity and geometry.
+/// Malformed ISO or partition metadata returns an invalid-data error.
+///
+/// Restores the original stream position before returning, including on detection
+/// errors. If restoration fails, returns the seek error.
 pub fn detect_iso<R: Read + Seek>(source: &mut R) -> io::Result<IsoLayout> {
+    let position = source.stream_position()?;
+    let result = detect_layout(source);
+    source.seek(SeekFrom::Start(position))?;
+    result
+}
+
+fn detect_layout<R: Read + Seek>(source: &mut R) -> io::Result<IsoLayout> {
     let size = source.seek(SeekFrom::End(0))?;
     if size < DESCRIPTORS + 6 {
         return Ok(IsoLayout::NotIso);
@@ -62,6 +78,12 @@ pub fn detect_iso<R: Read + Seek>(source: &mut R) -> io::Result<IsoLayout> {
         if start + count > size / 512 {
             return Err(invalid("MBR partition exceeds image size"));
         }
+        if entry[4] == 0xee {
+            if start != 1 {
+                return Err(invalid("invalid protective MBR partition"));
+            }
+            validate_gpt(source, size)?;
+        }
         hybrid = true;
     }
     Ok(if hybrid {
@@ -69,4 +91,66 @@ pub fn detect_iso<R: Read + Seek>(source: &mut R) -> io::Result<IsoLayout> {
     } else {
         IsoLayout::Plain
     })
+}
+
+fn validate_gpt<R: Read + Seek>(source: &mut R, size: u64) -> io::Result<()> {
+    let sectors = size / 512;
+    source.seek(SeekFrom::Start(512))?;
+    let mut header = [0; 512];
+    source.read_exact(&mut header)?;
+    let field32 = |offset| u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap());
+    let field64 = |offset| u64::from_le_bytes(header[offset..offset + 8].try_into().unwrap());
+    let header_size = field32(12) as usize;
+    if &header[..8] != b"EFI PART"
+        || field32(8) != 0x0001_0000
+        || !(92..=512).contains(&header_size)
+        || field32(20) != 0
+        || field64(24) != 1
+    {
+        return Err(invalid("invalid GPT header"));
+    }
+    let backup = field64(32);
+    let first = field64(40);
+    let last = field64(48);
+    let table = field64(72);
+    let count = field32(80);
+    let entry_size = field32(84);
+    let table_crc = field32(88);
+    let header_crc = field32(16);
+    header[16..20].fill(0);
+    if crc32fast::hash(&header[..header_size]) != header_crc {
+        return Err(invalid("invalid GPT header checksum"));
+    }
+
+    let table_bytes = u64::from(count) * u64::from(entry_size);
+    let table_sectors = table_bytes.div_ceil(512);
+    if count == 0
+        || entry_size < 128
+        || !entry_size.is_power_of_two()
+        || table < 2
+        || table
+            .checked_add(table_sectors)
+            .is_none_or(|end| end > first)
+        || first > last
+        || last >= backup
+        || backup >= sectors
+        || backup - last <= table_sectors
+    {
+        return Err(invalid("invalid GPT partition array bounds"));
+    }
+
+    source.seek(SeekFrom::Start(table * 512))?;
+    let mut remaining = table_bytes;
+    let mut buffer = [0; 8192];
+    let mut checksum = crc32fast::Hasher::new();
+    while remaining != 0 {
+        let len = remaining.min(buffer.len() as u64) as usize;
+        source.read_exact(&mut buffer[..len])?;
+        checksum.update(&buffer[..len]);
+        remaining -= len as u64;
+    }
+    if checksum.finalize() != table_crc {
+        return Err(invalid("invalid GPT partition array checksum"));
+    }
+    Ok(())
 }
