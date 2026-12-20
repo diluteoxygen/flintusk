@@ -1,3 +1,6 @@
+mod pipeline;
+pub use pipeline::{Options, Phase, Progress, write_image};
+
 use flintusk_core::{Device, Refusal};
 use flintusk_image::RawImage;
 

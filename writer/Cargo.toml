@@ -7,3 +7,12 @@ license.workspace = true
 [dependencies]
 flintusk-core.workspace = true
 flintusk-image.workspace = true
+flintusk-platform.workspace = true
+blake3 = { version = "1", features = ["rayon"] }
+
+[target.'cfg(windows)'.dependencies]
+blake3 = { version = "1", features = ["pure"] }
+
+[dev-dependencies]
+tempfile = "3"
+libc = "0.2"

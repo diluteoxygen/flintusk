@@ -1,0 +1,265 @@
+use std::cell::Cell;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use flintusk_core::Device;
+use flintusk_platform::RawDevice;
+use flintusk_writer::{Options, Phase, write_image};
+
+struct Target {
+    file: File,
+    info: Device,
+    alignment: usize,
+    write_limit: usize,
+    synced: Cell<bool>,
+    fail_sync: bool,
+    corrupt_read: bool,
+}
+
+impl Target {
+    fn new(size_bytes: u64) -> Self {
+        Self {
+            file: tempfile::tempfile().unwrap(),
+            info: Device {
+                id: "fixture".into(),
+                label: "TEST".into(),
+                size_bytes,
+                system: false,
+                mounted: false,
+                unavailable: None,
+                removable: true,
+            },
+            alignment: 1,
+            write_limit: usize::MAX,
+            synced: Cell::new(false),
+            fail_sync: false,
+            corrupt_read: false,
+        }
+    }
+
+    fn check_buffer(&mut self, buf: &[u8]) {
+        assert!(buf.as_ptr().addr().is_multiple_of(self.alignment));
+        assert!(buf.len().is_multiple_of(self.alignment));
+        let offset = self.file.stream_position().unwrap();
+        assert!(offset.is_multiple_of(self.alignment as u64));
+        assert!(offset + buf.len() as u64 <= self.info.size_bytes);
+    }
+
+    fn copy(&mut self, data: &[u8], options: Options) -> io::Result<u64> {
+        write_image(data, self, options, &AtomicBool::new(false), |_| {})
+    }
+}
+
+impl Read for Target {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        assert!(self.synced.get());
+        self.check_buffer(buf);
+        let count = self.file.read(buf)?;
+        if self.corrupt_read && count > 0 {
+            buf[0] ^= 1;
+        }
+        Ok(count)
+    }
+}
+
+impl Write for Target {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.check_buffer(buf);
+        self.synced.set(false);
+        self.file.write(&buf[..buf.len().min(self.write_limit)])
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for Target {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+impl RawDevice for Target {
+    fn device(&self) -> &Device {
+        &self.info
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        if self.fail_sync {
+            return Err(io::Error::other("sync failed"));
+        }
+        self.file.sync_all()?;
+        self.synced.set(true);
+        Ok(())
+    }
+}
+
+#[test]
+fn retries_short_writes_and_rejects_zero_writes() {
+    let mut target = Target::new(8);
+    target.write_limit = 3;
+    assert_eq!(target.copy(b"abcdefgh", Options::default()).unwrap(), 8);
+    target.file.rewind().unwrap();
+    let mut data = [0; 8];
+    target.file.read_exact(&mut data).unwrap();
+    assert_eq!(&data, b"abcdefgh");
+    target.write_limit = 0;
+    assert!(target.copy(b"x", Options::default()).is_err());
+}
+
+#[test]
+fn refuses_unsafe_and_oversized_images_before_writing() {
+    let mut target = Target::new(511);
+    target.info.system = true;
+    assert!(target.copy(b"x", Options::default()).is_err());
+    target.info.system = false;
+    let oversized = Options {
+        expected_bytes: Some(512),
+        ..Options::default()
+    };
+    assert!(target.copy(&[1; 512], oversized).is_err());
+    let padded = Options {
+        alignment: 512,
+        ..Options::default()
+    };
+    assert!(target.copy(b"x", padded).is_err());
+    assert!(target.copy(&[1; 512], Options::default()).is_err());
+    assert_eq!(target.file.metadata().unwrap().len(), 0);
+}
+
+#[test]
+fn rejects_empty_and_incorrectly_sized_streams() {
+    for data in [b"".as_slice(), b"abc", b"abcde"] {
+        let mut target = Target::new(16);
+        let options = Options {
+            expected_bytes: (!data.is_empty()).then_some(4),
+            ..Options::default()
+        };
+        assert!(target.copy(data, options).is_err());
+    }
+}
+
+#[test]
+fn sync_and_readback_errors_fail_the_write() {
+    let mut target = Target::new(8);
+    target.fail_sync = true;
+    assert!(target.copy(b"abc", Options::default()).is_err());
+    target.fail_sync = false;
+    target.corrupt_read = true;
+    assert!(target.copy(b"abc", Options::default()).is_err());
+}
+
+#[test]
+fn aligns_io_and_reports_logical_bytes_in_each_phase() {
+    let input = vec![0xab; 9 * 1024 * 1024 + 17];
+    let size = input.len() as u64;
+    let mut target = Target::new(size.next_multiple_of(4096));
+    target.alignment = 4096;
+    let options = Options {
+        expected_bytes: Some(size),
+        alignment: target.alignment,
+        queue_depth: 1,
+    };
+    let mut written = 0;
+    let mut verified = 0;
+    let copied = write_image(
+        input.as_slice(),
+        &mut target,
+        options,
+        &AtomicBool::new(false),
+        |p| {
+            assert_eq!(p.total, Some(size));
+            let previous = match p.phase {
+                Phase::Writing => {
+                    assert_eq!(verified, 0);
+                    &mut written
+                }
+                Phase::Verifying => {
+                    assert_eq!(written, size);
+                    &mut verified
+                }
+            };
+            assert!((*previous..=size).contains(&p.bytes));
+            if p.bytes == size {
+                assert_eq!(p.eta, Some(Duration::ZERO));
+            }
+            *previous = p.bytes;
+        },
+    )
+    .unwrap();
+    assert_eq!((copied, written, verified), (size, size, size));
+    target.file.rewind().unwrap();
+    let mut output = Vec::new();
+    target.file.read_to_end(&mut output).unwrap();
+    assert_eq!(output.len() as u64, target.info.size_bytes);
+    assert!(output.starts_with(&input));
+    assert!(output[input.len()..].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn cancels_before_start_and_while_streaming_without_a_total() {
+    let mut target = Target::new(16 * 1024 * 1024);
+    let cancel = AtomicBool::new(true);
+    assert!(
+        write_image(
+            b"x".as_slice(),
+            &mut target,
+            Options::default(),
+            &cancel,
+            |_| {}
+        )
+        .is_err()
+    );
+    assert_eq!(target.file.metadata().unwrap().len(), 0);
+
+    cancel.store(false, Ordering::Relaxed);
+    let source = io::repeat(1).take(target.info.size_bytes);
+    let result = write_image(source, &mut target, Options::default(), &cancel, |p| {
+        assert!(matches!(p.phase, Phase::Writing));
+        assert_eq!(p.total, None);
+        assert_eq!(p.eta, None);
+        if p.bytes > 0 {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    });
+    assert!(result.is_err());
+    assert!(cancel.load(Ordering::Relaxed));
+    assert!(target.file.metadata().unwrap().len() < target.info.size_bytes);
+}
+
+#[test]
+fn stops_before_retrying_an_unaligned_transfer() {
+    let mut target = Target::new(4096);
+    target.alignment = 4096;
+    target.write_limit = 511;
+    let options = Options {
+        alignment: 4096,
+        queue_depth: 1,
+        ..Options::default()
+    };
+    assert!(target.copy(b"image", options).is_err());
+    assert_eq!(target.file.metadata().unwrap().len(), 511);
+}
+
+#[test]
+fn streams_a_compressed_iso_to_the_target() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/empty.iso.gz");
+    let source = flintusk_image::open(&path).unwrap();
+    let mut target = Target::new(512 * 1024);
+    let len = write_image(
+        source,
+        &mut target,
+        Options::default(),
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(len, 181 * 2048);
+    target.file.seek(SeekFrom::Start(16 * 2048)).unwrap();
+    let mut descriptor = [0; 7];
+    target.file.read_exact(&mut descriptor).unwrap();
+    assert_eq!(&descriptor, b"\x01CD001\x01");
+}
