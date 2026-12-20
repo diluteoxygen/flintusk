@@ -426,9 +426,11 @@ dependencies = [
  "bzip2",
  "crc32fast",
  "flate2",
+ "libc",
  "lzma-rust2",
  "ruzstd",
  "tempfile",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

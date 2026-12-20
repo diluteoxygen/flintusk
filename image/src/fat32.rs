@@ -104,6 +104,13 @@ pub fn format_fat32(file: &mut File, offset: u64, capacity: u64) -> io::Result<F
         )
     })?;
 
+    if is_append_mode(file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot format with an append-mode file handle",
+        ));
+    }
+
     let boot = boot_sector(layout, hidden_sectors);
     let mut info = [0; 512];
     info[..4].copy_from_slice(&0x4161_5252u32.to_le_bytes());
@@ -136,6 +143,49 @@ pub fn format_fat32(file: &mut File, offset: u64, capacity: u64) -> io::Result<F
     }
     file.write_all(&zeros[..usize::from(layout.sectors_per_cluster) * 512])?;
     Ok(layout)
+}
+
+#[cfg(unix)]
+fn is_append_mode(file: &File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: The borrowed file keeps the descriptor open for this flag query.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags & libc::O_APPEND != 0)
+}
+
+#[cfg(windows)]
+fn is_append_mode(file: &File) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_ACCESS_INFORMATION, FileAccessInformation, NtQueryInformationFile,
+    };
+    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_APPEND_DATA, FILE_WRITE_DATA};
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let mut status_block = IO_STATUS_BLOCK::default();
+    let mut access = FILE_ACCESS_INFORMATION::default();
+    // SAFETY: The file handle is live and both output buffers are valid for the query.
+    let status = unsafe {
+        NtQueryInformationFile(
+            file.as_raw_handle(),
+            &mut status_block,
+            (&mut access as *mut FILE_ACCESS_INFORMATION).cast(),
+            size_of::<FILE_ACCESS_INFORMATION>() as u32,
+            FileAccessInformation,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(unsafe {
+            RtlNtStatusToDosError(status) as i32
+        }));
+    }
+    // Windows forces writes to EOF when append access is granted without write access.
+    Ok(access.AccessFlags & FILE_APPEND_DATA != 0 && access.AccessFlags & FILE_WRITE_DATA == 0)
 }
 
 fn boot_sector(layout: Fat32Layout, hidden_sectors: u32) -> [u8; 512] {

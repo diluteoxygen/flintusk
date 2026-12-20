@@ -175,6 +175,30 @@ fn invalid_format_leaves_file_unchanged() {
     }
 }
 
+#[test]
+fn append_mode_leaves_file_unchanged() {
+    use flintusk_image::format_fat32;
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    let offset = SECTOR;
+    let capacity = MIN_SECTORS * SECTOR;
+    let size = offset + capacity + SECTOR;
+    let original = vec![0xa5; size as usize];
+    let mut target = tempfile::NamedTempFile::new().unwrap();
+    target.write_all(&original).unwrap();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(target.path())
+        .unwrap();
+
+    let result = format_fat32(&mut file, offset, capacity);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(file.metadata().unwrap().len(), size);
+    assert!(std::fs::read(target.path()).unwrap() == original);
+}
+
 fn fixture(size: u64) -> std::fs::File {
     use std::io::Write;
     let mut file = tempfile::tempfile().unwrap();
