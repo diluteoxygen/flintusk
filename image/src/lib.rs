@@ -4,7 +4,9 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
 use std::path::Path;
 mod iso;
+mod partition;
 pub use iso::{IsoLayout, detect_iso};
+pub use partition::build_mbr;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RawImage {
