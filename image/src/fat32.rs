@@ -181,37 +181,15 @@ pub fn allocate_fat32(
     size: u64,
 ) -> io::Result<Option<Fat32Allocation>> {
     let (layout, hidden_sectors) = checked_partition(file, offset, capacity)?;
+    let free = allocation_metadata(file, offset, layout, hidden_sectors)?;
+    let end = layout.cluster_count + 2;
+    let first = end - free;
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "unexpected FAT32 allocation metadata",
         )
     };
-    let mut sector = [0; 512];
-    let boot = boot_sector(layout, hidden_sectors);
-    for relative in [0, 6] {
-        read_exact_at(file, &mut sector, offset + relative * SECTOR_SIZE)?;
-        if sector != boot {
-            return Err(invalid());
-        }
-    }
-
-    read_exact_at(file, &mut sector, offset + SECTOR_SIZE)?;
-    let free = u32::from_le_bytes(sector[488..492].try_into().unwrap());
-    let end = layout.cluster_count + 2;
-    if free > layout.cluster_count - 1 {
-        return Err(invalid());
-    }
-    let first = end - free;
-    let hint = if free == 0 { u32::MAX } else { first };
-    let info = fsinfo_sector(free, hint);
-    if sector != info {
-        return Err(invalid());
-    }
-    read_exact_at(file, &mut sector, offset + 7 * SECTOR_SIZE)?;
-    if sector != info {
-        return Err(invalid());
-    }
 
     let cluster_bytes = u64::from(layout.sectors_per_cluster) * SECTOR_SIZE;
     let count = size.div_ceil(cluster_bytes);
@@ -277,6 +255,199 @@ pub fn allocate_fat32(
             + u64::from(first - 2) * cluster_bytes,
         capacity: u64::from(count) * cluster_bytes,
     }))
+}
+
+fn allocation_metadata(
+    file: &File,
+    offset: u64,
+    layout: Fat32Layout,
+    hidden_sectors: u32,
+) -> io::Result<u32> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected FAT32 allocation metadata",
+        )
+    };
+    let mut sector = [0; 512];
+    let boot = boot_sector(layout, hidden_sectors);
+    for relative in [0, 6] {
+        read_exact_at(file, &mut sector, offset + relative * SECTOR_SIZE)?;
+        if sector != boot {
+            return Err(invalid());
+        }
+    }
+
+    read_exact_at(file, &mut sector, offset + SECTOR_SIZE)?;
+    let free = u32::from_le_bytes(sector[488..492].try_into().unwrap());
+    let end = layout.cluster_count + 2;
+    if free > layout.cluster_count - 1 {
+        return Err(invalid());
+    }
+    let first = end - free;
+    let hint = if free == 0 { u32::MAX } else { first };
+    let info = fsinfo_sector(free, hint);
+    if sector != info {
+        return Err(invalid());
+    }
+    read_exact_at(file, &mut sector, offset + 7 * SECTOR_SIZE)?;
+    if sector != info {
+        return Err(invalid());
+    }
+
+    Ok(free)
+}
+
+/// Create a regular file entry in the single-cluster root of a partition made
+/// by format_fat32. Names are uppercase ASCII 8.3, with an optional extension.
+/// The caller must exclusively control the file and supply an unused allocation
+/// from allocate_fat32 (None for an empty file). Validation precedes all writes.
+/// On a write error, reformat before continuing. Positional I/O may move the
+/// shared cursor on Windows.
+pub fn create_fat32_root_entry(
+    file: &File,
+    offset: u64,
+    capacity: u64,
+    name: &str,
+    allocation: Option<Fat32Allocation>,
+    size: u64,
+) -> io::Result<()> {
+    let name = short_name(name)?;
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "inconsistent FAT32 file allocation",
+        )
+    };
+    let size = u32::try_from(size).map_err(|_| invalid())?;
+    let (layout, hidden_sectors) = checked_partition(file, offset, capacity)?;
+    let free = allocation_metadata(file, offset, layout, hidden_sectors)?;
+    let cluster_bytes = u64::from(layout.sectors_per_cluster) * SECTOR_SIZE;
+    let root = offset + u64::from(layout.first_data_sector) * SECTOR_SIZE;
+    let allocated_end = layout.cluster_count + 2 - free;
+    let first = match allocation {
+        None if size == 0 => 0,
+        Some(chain) if size != 0 => {
+            let count = u64::from(size).div_ceil(cluster_bytes);
+            if chain.first_cluster < 3
+                || chain.cluster_count as u64 != count
+                || chain
+                    .first_cluster
+                    .checked_add(chain.cluster_count)
+                    .is_none_or(|end| end > allocated_end)
+                || chain.capacity != count * cluster_bytes
+                || chain.data_offset != root + u64::from(chain.first_cluster - 2) * cluster_bytes
+            {
+                return Err(invalid());
+            }
+            chain.first_cluster
+        }
+        _ => return Err(invalid()),
+    };
+
+    let fat_start = offset + u64::from(layout.reserved_sectors) * SECTOR_SIZE;
+    let fat_bytes = u64::from(layout.sectors_per_fat) * SECTOR_SIZE;
+    let mut buffer = [0; 32 * 1024];
+    for fat in [fat_start, fat_start + fat_bytes] {
+        read_exact_at(file, &mut buffer[..12], fat)?;
+        if buffer[..12] != INITIAL_FAT_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected FAT32 root chain",
+            ));
+        }
+        if let Some(chain) = allocation {
+            // A file must start at a chain boundary, even if a suffix fits its size.
+            read_exact_at(file, &mut buffer[..4], fat + u64::from(first - 1) * 4)?;
+            if buffer[..4] != 0x0fff_ffffu32.to_le_bytes() {
+                return Err(invalid());
+            }
+            let end = first + chain.cluster_count;
+            let mut cluster = first;
+            while cluster < end {
+                let entries = (end - cluster).min((buffer.len() / 4) as u32);
+                let bytes = &mut buffer[..entries as usize * 4];
+                read_exact_at(file, bytes, fat + u64::from(cluster) * 4)?;
+                for entry in bytes.chunks_exact(4) {
+                    cluster += 1;
+                    let expected = if cluster == end { 0x0fff_ffff } else { cluster };
+                    if entry != expected.to_le_bytes() {
+                        return Err(invalid());
+                    }
+                }
+            }
+        }
+    }
+
+    let directory = &mut buffer[..cluster_bytes as usize];
+    read_exact_at(file, directory, root)?;
+    let mut slot = None;
+    for (index, entry) in directory.chunks_exact(32).enumerate() {
+        match entry[0] {
+            0 => {
+                slot.get_or_insert(index);
+                break;
+            }
+            0xe5 => {
+                slot.get_or_insert(index);
+            }
+            _ if entry[11] == 0x0f => {}
+            _ => {
+                if entry[..11].eq_ignore_ascii_case(&name) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "FAT32 name already exists",
+                    ));
+                }
+                let cluster = (u32::from(u16::from_le_bytes([entry[20], entry[21]])) << 16)
+                    | u32::from(u16::from_le_bytes([entry[26], entry[27]]));
+                if first != 0 && cluster == first {
+                    return Err(invalid());
+                }
+            }
+        }
+    }
+    let slot = slot.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::StorageFull, "FAT32 root directory is full")
+    })? * 32;
+    let mut entry = [0; 32];
+    entry[..11].copy_from_slice(&name);
+    entry[11] = 0x20;
+    entry[20..22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
+    entry[26..28].copy_from_slice(&(first as u16).to_le_bytes());
+    entry[28..32].copy_from_slice(&size.to_le_bytes());
+    // Preserve the end marker when consuming an unused slot with stale data after it.
+    if directory[slot] == 0 && directory.get(slot + 32).is_some_and(|&byte| byte != 0) {
+        write_all_at(file, &[0], &mut (root + slot as u64 + 32))?;
+    }
+    write_all_at(file, &entry, &mut (root + slot as u64))
+}
+
+fn short_name(name: &str) -> io::Result<[u8; 11]> {
+    let (base, extension) = name.split_once('.').unwrap_or((name, ""));
+    let valid = |part: &str| {
+        part.bytes().all(|byte| {
+            byte.is_ascii_uppercase()
+                || byte.is_ascii_digit()
+                || b"$%'-_@~`!(){}^#&".contains(&byte)
+        })
+    };
+    if base.is_empty()
+        || base.len() > 8
+        || extension.len() > 3
+        || name.ends_with('.')
+        || !valid(base)
+        || !valid(extension)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an uppercase FAT32 short name",
+        ));
+    }
+    let mut result = [b' '; 11];
+    result[..base.len()].copy_from_slice(base.as_bytes());
+    result[8..8 + extension.len()].copy_from_slice(extension.as_bytes());
+    Ok(result)
 }
 
 fn fsinfo_sector(free: u32, next: u32) -> [u8; 512] {

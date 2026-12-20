@@ -536,3 +536,194 @@ fn rejected_allocations_preserve_image() {
     assert!(allocate_fat32(&file, offset, capacity, 1).is_err());
     assert!(read_at(&mut file, 0, size as usize) == corrupted);
 }
+
+#[test]
+fn root_entry_encodes_short_name_cluster_and_size() {
+    use flintusk_image::{allocate_fat32, create_fat32_root_entry, format_fat32};
+
+    let offset = SECTOR;
+    let capacity = (MIN_SECTORS + 32) * SECTOR;
+    let size = offset + capacity + SECTOR;
+    let mut file = fixture(size);
+    let layout = format_fat32(&mut file, offset, capacity).unwrap();
+    let root = offset + u64::from(layout.first_data_sector) * SECTOR;
+    allocate_fat32(&file, offset, capacity, 65_534 * SECTOR).unwrap();
+    let allocation = allocate_fat32(&file, offset, capacity, 513).unwrap();
+    // Use a high cluster with both halves of the cluster number nonzero.
+    assert_eq!(allocation.unwrap().first_cluster, 65_537);
+    let mut expected = read_at(&mut file, 0, size as usize);
+    create_fat32_root_entry(&file, offset, capacity, "BOOTX64.EFI", allocation, 513).unwrap();
+    create_fat32_root_entry(&file, offset, capacity, "EMPTY", None, 0).unwrap();
+    let mut entry = [0; 32];
+    entry[..11].copy_from_slice(b"BOOTX64 EFI");
+    entry[11] = 0x20;
+    entry[20..22].copy_from_slice(&1u16.to_le_bytes());
+    entry[26..28].copy_from_slice(&1u16.to_le_bytes());
+    entry[28..32].copy_from_slice(&513u32.to_le_bytes());
+    expected[root as usize..root as usize + 32].copy_from_slice(&entry);
+    entry[..11].copy_from_slice(b"EMPTY      ");
+    entry[20..22].fill(0);
+    entry[26..28].fill(0);
+    entry[28..32].fill(0);
+    expected[root as usize + 32..root as usize + 64].copy_from_slice(&entry);
+    assert!(read_at(&mut file, 0, size as usize) == expected);
+    assert_eq!(file.metadata().unwrap().len(), size);
+}
+
+#[test]
+fn root_entry_rejects_invalid_names_allocations_and_duplicates() {
+    use flintusk_image::{allocate_fat32, create_fat32_root_entry, format_fat32};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let offset = SECTOR;
+    let capacity = MIN_SECTORS * SECTOR;
+    let size = offset + capacity + SECTOR;
+    let mut file = fixture(size);
+    let layout = format_fat32(&mut file, offset, capacity).unwrap();
+    let allocation = allocate_fat32(&file, offset, capacity, 513)
+        .unwrap()
+        .unwrap();
+    create_fat32_root_entry(&file, offset, capacity, "EXIST.TXT", None, 0).unwrap();
+    let original = read_at(&mut file, 0, size as usize);
+    for name in [
+        "",
+        ".TXT",
+        "FILE.",
+        "TOOLONGXX.TXT",
+        "FILE.LONG",
+        "file.txt",
+        "A B",
+        "A/B",
+        "A\\B",
+        "A..B",
+        "A?B",
+        "É",
+        "EXIST.TXT",
+    ] {
+        assert!(
+            create_fat32_root_entry(&file, offset, capacity, name, Some(allocation), 513).is_err(),
+            "{name}"
+        );
+    }
+    for (chain, length) in [
+        (None, 1),
+        (Some(allocation), 0),
+        (Some(allocation), 512),
+        (Some(allocation), 1025),
+        (Some(allocation), u64::from(u32::MAX) + 1),
+        (
+            Some(flintusk_image::Fat32Allocation {
+                first_cluster: 2,
+                ..allocation
+            }),
+            513,
+        ),
+        (
+            Some(flintusk_image::Fat32Allocation {
+                data_offset: allocation.data_offset + SECTOR,
+                ..allocation
+            }),
+            513,
+        ),
+        (
+            Some(flintusk_image::Fat32Allocation {
+                capacity: 513,
+                ..allocation
+            }),
+            513,
+        ),
+        (
+            Some(flintusk_image::Fat32Allocation {
+                first_cluster: 5,
+                data_offset: allocation.data_offset + 2 * SECTOR,
+                ..allocation
+            }),
+            513,
+        ),
+    ] {
+        assert!(
+            create_fat32_root_entry(&file, offset, capacity, "NEW.TXT", chain, length).is_err()
+        );
+    }
+    assert!(read_at(&mut file, 0, size as usize) == original);
+    // A suffix of a chain is not a separate allocation.
+    let suffix = flintusk_image::Fat32Allocation {
+        first_cluster: allocation.first_cluster + 1,
+        cluster_count: 1,
+        data_offset: allocation.data_offset + SECTOR,
+        capacity: SECTOR,
+    };
+    assert!(create_fat32_root_entry(&file, offset, capacity, "SUFFIX", Some(suffix), 1).is_err());
+    assert!(read_at(&mut file, 0, size as usize) == original);
+    // Corrupt the second FAT's first link.
+    let link = offset + (32 + u64::from(layout.sectors_per_fat)) * SECTOR + 12;
+    file.seek(SeekFrom::Start(link)).unwrap();
+    file.write_all(&[0; 4]).unwrap();
+    let corrupt = read_at(&mut file, 0, size as usize);
+    assert!(
+        create_fat32_root_entry(&file, offset, capacity, "NEW.TXT", Some(allocation), 513).is_err()
+    );
+    assert!(read_at(&mut file, 0, size as usize) == corrupt);
+    file.seek(SeekFrom::Start(link)).unwrap();
+    file.write_all(&4u32.to_le_bytes()).unwrap();
+    create_fat32_root_entry(&file, offset, capacity, "NEW.TXT", Some(allocation), 513).unwrap();
+    let original = read_at(&mut file, 0, size as usize);
+    assert!(
+        create_fat32_root_entry(&file, offset, capacity, "ALIAS", Some(allocation), 513).is_err()
+    );
+    assert!(read_at(&mut file, 0, size as usize) == original);
+    assert_eq!(file.metadata().unwrap().len(), size);
+}
+
+#[test]
+fn root_entry_rejects_full_directory() {
+    use flintusk_image::{create_fat32_root_entry, format_fat32};
+
+    let offset = SECTOR;
+    let capacity = MIN_SECTORS * SECTOR;
+    let size = offset + capacity + SECTOR;
+    let mut file = fixture(size);
+    format_fat32(&mut file, offset, capacity).unwrap();
+    for i in 0..16 {
+        create_fat32_root_entry(&file, offset, capacity, &format!("F{i}.TXT"), None, 0).unwrap();
+    }
+    let original = read_at(&mut file, 0, size as usize);
+    assert_eq!(
+        create_fat32_root_entry(&file, offset, capacity, "FULL.TXT", None, 0)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StorageFull
+    );
+    assert!(read_at(&mut file, 0, size as usize) == original);
+    assert_eq!(file.metadata().unwrap().len(), size);
+}
+
+#[test]
+fn root_entry_reuses_deleted_slot_after_duplicate_scan() {
+    use flintusk_image::{create_fat32_root_entry, format_fat32};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let offset = SECTOR;
+    let capacity = MIN_SECTORS * SECTOR;
+    let size = offset + capacity + SECTOR;
+    let mut file = fixture(size);
+    let layout = format_fat32(&mut file, offset, capacity).unwrap();
+    let root = offset + u64::from(layout.first_data_sector) * SECTOR;
+    for name in ["FIRST", "SECOND"] {
+        create_fat32_root_entry(&file, offset, capacity, name, None, 0).unwrap();
+    }
+    file.seek(SeekFrom::Start(root)).unwrap();
+    file.write_all(&[0xe5]).unwrap();
+    let mut expected = read_at(&mut file, 0, size as usize);
+    assert_eq!(
+        create_fat32_root_entry(&file, offset, capacity, "SECOND", None, 0)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert!(read_at(&mut file, 0, size as usize) == expected);
+    create_fat32_root_entry(&file, offset, capacity, "FILE-123.ABC", None, 0).unwrap();
+    expected[root as usize..root as usize + 11].copy_from_slice(b"FILE-123ABC");
+    assert!(read_at(&mut file, 0, size as usize) == expected);
+    assert_eq!(file.metadata().unwrap().len(), size);
+}
