@@ -210,3 +210,141 @@ fn detection_preserves_position() {
         }
     }
 }
+
+fn both32(field: &mut [u8], value: u32) {
+    field[..4].copy_from_slice(&value.to_le_bytes());
+    field[4..8].copy_from_slice(&value.to_be_bytes());
+}
+
+fn both16(field: &mut [u8], value: u16) {
+    field[..2].copy_from_slice(&value.to_le_bytes());
+    field[2..4].copy_from_slice(&value.to_be_bytes());
+}
+
+fn record(name: &[u8], block: u32, size: u32, flags: u8) -> Vec<u8> {
+    let len = 33 + name.len() + usize::from(name.len().is_multiple_of(2));
+    let mut bytes = vec![0; len];
+    bytes[0] = len as u8;
+    both32(&mut bytes[2..10], block);
+    both32(&mut bytes[10..18], size);
+    bytes[25] = flags;
+    both16(&mut bytes[28..32], 1);
+    bytes[32] = name.len() as u8;
+    bytes[33..33 + name.len()].copy_from_slice(name);
+    bytes
+}
+
+fn root_fixture() -> Vec<u8> {
+    let mut bytes = fixture();
+    bytes.resize(24 * SECTOR, 0);
+    let pvd = &mut bytes[16 * SECTOR..17 * SECTOR];
+    both32(&mut pvd[80..88], 24);
+    both16(&mut pvd[120..124], 1);
+    both16(&mut pvd[124..128], 1);
+    both16(&mut pvd[128..132], SECTOR as u16);
+    pvd[156..190].copy_from_slice(&record(&[0], 18, 4096, 2));
+    let mut offset = 18 * SECTOR;
+    for entry in [
+        record(&[0], 18, 4096, 2),
+        record(&[1], 18, 4096, 2),
+        record(b"BOOT", 20, 2048, 2),
+        record(b"README.TXT;1", 21, 13, 0),
+    ] {
+        bytes[offset..offset + entry.len()].copy_from_slice(&entry);
+        offset += entry.len();
+    }
+    let entry = record(b"INSTALL.WIM;1", 22, 4096, 0);
+    bytes[19 * SECTOR..19 * SECTOR + entry.len()].copy_from_slice(&entry);
+    bytes
+}
+
+#[test]
+fn root_entries_preserve_names_offsets_and_position() {
+    use flintusk_image::{IsoEntry, read_iso_root};
+    let bytes = root_fixture();
+    let mut source = file(&bytes);
+    source.seek(SeekFrom::Start(123)).unwrap();
+    assert_eq!(
+        read_iso_root(&mut source).unwrap(),
+        [
+            IsoEntry {
+                name: "BOOT".into(),
+                offset_bytes: 20 * 2048,
+                size_bytes: 2048,
+                is_dir: true
+            },
+            IsoEntry {
+                name: "README.TXT;1".into(),
+                offset_bytes: 21 * 2048,
+                size_bytes: 13,
+                is_dir: false
+            },
+            IsoEntry {
+                name: "INSTALL.WIM;1".into(),
+                offset_bytes: 22 * 2048,
+                size_bytes: 4096,
+                is_dir: false
+            },
+        ]
+    );
+    assert_eq!(source.stream_position().unwrap(), 123);
+    assert_eq!(detect_iso(&mut source).unwrap(), IsoLayout::Plain);
+}
+
+#[test]
+fn invalid_root_records_preserve_position() {
+    use flintusk_image::read_iso_root;
+    use std::io::ErrorKind::InvalidData;
+    let root = 18 * SECTOR;
+    let pvd = 16 * SECTOR;
+    let valid = root_fixture();
+    let mut cases = vec![
+        valid[..valid.len() - 1].to_vec(),
+        fixture(),
+        b"tiny".to_vec(),
+    ];
+    for (offset, value) in [
+        (root + 68, 1),
+        (root + 68, 37),
+        (root + 68 + 32, 250),
+        (root + 68 + 6, 1),
+        (root + 68 + 32, 0),
+        (root + 200, 1),
+        (pvd + 156, 33),
+        (pvd + 166, 1),
+        (19 * SECTOR + 25, 128),
+    ] {
+        let mut bytes = valid.clone();
+        bytes[offset] = value;
+        cases.push(bytes);
+    }
+    let mut beyond = valid.clone();
+    both32(&mut beyond[19 * SECTOR + 2..19 * SECTOR + 10], 23);
+    cases.push(beyond);
+    let mut truncated = valid.clone();
+    both32(&mut truncated[pvd + 166..pvd + 174], 69);
+    cases.push(truncated);
+    let mut outside_root = valid.clone();
+    both32(&mut outside_root[pvd + 158..pvd + 166], 23);
+    cases.push(outside_root);
+    let mut outside_volume = valid.clone();
+    both32(&mut outside_volume[pvd + 80..pvd + 88], 23);
+    cases.push(outside_volume);
+    for bytes in cases {
+        let mut source = file(&bytes);
+        source.seek(SeekFrom::Start(123)).unwrap();
+        assert_eq!(read_iso_root(&mut source).unwrap_err().kind(), InvalidData);
+        assert_eq!(source.stream_position().unwrap(), 123);
+    }
+}
+
+#[test]
+fn empty_root_directory() {
+    let mut bytes = root_fixture();
+    bytes[18 * SECTOR + 68..20 * SECTOR].fill(0);
+    assert!(
+        flintusk_image::read_iso_root(&mut file(&bytes))
+            .unwrap()
+            .is_empty()
+    );
+}

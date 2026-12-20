@@ -39,26 +39,7 @@ fn detect_layout<R: Read + Seek>(source: &mut R) -> io::Result<IsoLayout> {
         return Ok(IsoLayout::NotIso);
     }
 
-    let mut offset = DESCRIPTORS;
-    let mut primary = false;
-    let mut descriptor = [0; SECTOR as usize];
-    loop {
-        if size - offset < SECTOR {
-            return Err(invalid("truncated ISO volume descriptor"));
-        }
-        source.seek(SeekFrom::Start(offset))?;
-        source.read_exact(&mut descriptor)?;
-        if &descriptor[1..6] != b"CD001" || descriptor[6] != 1 {
-            return Err(invalid("invalid ISO volume descriptor"));
-        }
-        match descriptor[0] {
-            1 => primary = true,
-            0 | 2 | 3 => (),
-            255 if primary => break,
-            _ => return Err(invalid("invalid ISO volume descriptor type")),
-        }
-        offset += SECTOR;
-    }
+    primary_descriptor(source, size)?;
     source.seek(SeekFrom::Start(0))?;
     let mut mbr = [0; 512];
     source.read_exact(&mut mbr)?;
@@ -91,6 +72,159 @@ fn detect_layout<R: Read + Seek>(source: &mut R) -> io::Result<IsoLayout> {
     } else {
         IsoLayout::Plain
     })
+}
+
+fn primary_descriptor<R: Read + Seek>(
+    source: &mut R,
+    size: u64,
+) -> io::Result<[u8; SECTOR as usize]> {
+    let mut offset = DESCRIPTORS;
+    let mut primary = None;
+    let mut descriptor = [0; SECTOR as usize];
+    loop {
+        if size.saturating_sub(offset) < SECTOR {
+            return Err(invalid("truncated ISO volume descriptor"));
+        }
+        source.seek(SeekFrom::Start(offset))?;
+        source.read_exact(&mut descriptor)?;
+        if &descriptor[1..6] != b"CD001" || descriptor[6] != 1 {
+            return Err(invalid("invalid ISO volume descriptor"));
+        }
+        match descriptor[0] {
+            1 => {
+                primary.get_or_insert(descriptor);
+            }
+            0 | 2 | 3 => (),
+            255 => return primary.ok_or_else(|| invalid("invalid ISO volume descriptor type")),
+            _ => return Err(invalid("invalid ISO volume descriptor type")),
+        }
+        offset += SECTOR;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsoEntry {
+    pub name: String,
+    pub offset_bytes: u64,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+}
+
+/// Read the primary ISO9660 root directory, preserving ISO identifiers (including
+/// version suffixes) and excluding the current and parent directory records.
+/// Supports single-volume images with 2048-byte logical blocks and contiguous,
+/// single-extent entries. Names come from the primary descriptor (ISO9660).
+/// Restores the original stream position on success or error.
+pub fn read_iso_root<R: Read + Seek>(source: &mut R) -> io::Result<Vec<IsoEntry>> {
+    let position = source.stream_position()?;
+    let result = parse_root(source);
+    source.seek(SeekFrom::Start(position))?;
+    result
+}
+
+fn both32(field: &[u8]) -> io::Result<u32> {
+    let little = u32::from_le_bytes(field[..4].try_into().unwrap());
+    let big = u32::from_be_bytes(field[4..8].try_into().unwrap());
+    if little != big {
+        return Err(invalid("inconsistent ISO numeric field"));
+    }
+    Ok(little)
+}
+
+fn both16(field: &[u8]) -> io::Result<u16> {
+    let little = u16::from_le_bytes(field[..2].try_into().unwrap());
+    let big = u16::from_be_bytes(field[2..4].try_into().unwrap());
+    if little != big {
+        return Err(invalid("inconsistent ISO numeric field"));
+    }
+    Ok(little)
+}
+
+fn parse_record(record: &[u8], volume_size: u64) -> io::Result<IsoEntry> {
+    if record.len() < 34 || !record.len().is_multiple_of(2) {
+        return Err(invalid("invalid ISO directory record length"));
+    }
+    let name_len = usize::from(record[32]);
+    let name_end = 33 + name_len;
+    if name_len == 0 || name_end + usize::from(name_len.is_multiple_of(2)) > record.len() {
+        return Err(invalid("invalid ISO identifier length"));
+    }
+    if record[25] & 0x80 != 0 || record[26] != 0 || record[27] != 0 || both16(&record[28..32])? != 1
+    {
+        return Err(invalid("unsupported ISO directory record"));
+    }
+    let offset_bytes = (u64::from(both32(&record[2..10])?) + u64::from(record[1])) * SECTOR;
+    let size_bytes = u64::from(both32(&record[10..18])?);
+    if offset_bytes + size_bytes > volume_size {
+        return Err(invalid("ISO extent exceeds volume"));
+    }
+    let identifier = &record[33..name_end];
+    let name = match identifier {
+        [0] => ".".into(),
+        [1] => "..".into(),
+        _ => {
+            if !identifier.iter().all(|byte| matches!(byte, 0x20..=0x7e)) {
+                return Err(invalid("invalid ISO identifier"));
+            }
+            String::from_utf8(identifier.to_vec()).unwrap()
+        }
+    };
+    Ok(IsoEntry {
+        name,
+        offset_bytes,
+        size_bytes,
+        is_dir: record[25] & 2 != 0,
+    })
+}
+
+fn parse_root<R: Read + Seek>(source: &mut R) -> io::Result<Vec<IsoEntry>> {
+    let size = source.seek(SeekFrom::End(0))?;
+    let primary = primary_descriptor(source, size)?;
+    if u64::from(both16(&primary[128..132])?) != SECTOR
+        || both16(&primary[120..124])? != 1
+        || both16(&primary[124..128])? != 1
+    {
+        return Err(invalid("unsupported ISO volume geometry"));
+    }
+    let volume_size = u64::from(both32(&primary[80..88])?) * SECTOR;
+    if volume_size > size {
+        return Err(invalid("ISO volume exceeds image size"));
+    }
+    let root = &primary[156..190];
+    if root[0] != 34 || root[32] != 1 || root[33] != 0 {
+        return Err(invalid("invalid ISO root record"));
+    }
+    let root = parse_record(root, volume_size)?;
+    if !root.is_dir || root.size_bytes == 0 {
+        return Err(invalid("invalid ISO root directory"));
+    }
+    source.seek(SeekFrom::Start(root.offset_bytes))?;
+    let mut entries = Vec::new();
+    let mut remaining = root.size_bytes;
+    let mut block = [0; SECTOR as usize];
+    while remaining != 0 {
+        let len = remaining.min(SECTOR) as usize;
+        source.read_exact(&mut block[..len])?;
+        let mut records = &block[..len];
+        while let Some(&length) = records.first() {
+            if length == 0 {
+                if records.iter().any(|&byte| byte != 0) {
+                    return Err(invalid("invalid ISO directory padding"));
+                }
+                break;
+            }
+            let record = records
+                .get(..usize::from(length))
+                .ok_or_else(|| invalid("truncated ISO directory record"))?;
+            let entry = parse_record(record, volume_size)?;
+            if !matches!(&record[33..33 + usize::from(record[32])], [0] | [1]) {
+                entries.push(entry);
+            }
+            records = &records[record.len()..];
+        }
+        remaining -= len as u64;
+    }
+    Ok(entries)
 }
 
 fn validate_gpt<R: Read + Seek>(source: &mut R, size: u64) -> io::Result<()> {
