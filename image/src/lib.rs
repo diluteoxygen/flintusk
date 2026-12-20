@@ -1,4 +1,6 @@
-use std::io;
+use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
 use std::path::Path;
 
@@ -19,5 +21,127 @@ impl RawImage {
         let size_bytes = NonZeroU64::new(metadata.len())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "image is empty"))?;
         Ok(Self { size_bytes })
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Detect the encoding by magic bytes. Read to EOF to validate stream checksums.
+pub fn open(path: &Path) -> io::Result<Box<dyn Read + Send>> {
+    RawImage::inspect(path)?;
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    let mut source = BufReader::new(file);
+    Ok(match source.fill_buf()? {
+        [] => return Err(invalid("image is empty")),
+        [0x1f, 0x8b, ..] => Box::new(flate2::bufread::MultiGzDecoder::new(source)),
+        [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => Box::new(lzma_rust2::XzReader::new(source, true)),
+        [b'B', b'Z', b'h', ..] => Box::new(bzip2::bufread::MultiBzDecoder::new(source)),
+        [0x28, 0xb5, 0x2f, 0xfd, ..] => Box::new(Zstd {
+            stream: StreamingDecoder::new(source).map_err(io::Error::other)?,
+            decoded: 0,
+        }),
+        [b'P', b'K', 3, 4, ..] | [b'P', b'K', 5, 6, ..] => Box::new(zip_image(source)?),
+        _ => Box::new(source),
+    })
+}
+
+struct Zstd {
+    stream: StreamingDecoder<BufReader<File>, FrameDecoder>,
+    decoded: u64,
+}
+
+impl Read for Zstd {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = self.stream.read(buf)?;
+            self.decoded += n as u64;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            let frame = &self.stream.decoder;
+            if frame.content_size() != 0 && frame.content_size() != self.decoded {
+                return Err(invalid("zstd frame length mismatch"));
+            }
+            if let Some(sum) = frame.get_checksum_from_data()
+                && Some(sum) != frame.get_calculated_checksum()
+            {
+                return Err(invalid("zstd checksum mismatch"));
+            }
+            if self.stream.get_mut().fill_buf()?.is_empty() {
+                return Ok(0);
+            }
+            let mut next = FrameDecoder::new();
+            next.init(self.stream.get_mut()).map_err(io::Error::other)?;
+            self.stream.decoder = next;
+            self.decoded = 0;
+        }
+    }
+}
+
+struct ZipImage {
+    data: Box<dyn Read + Send>,
+    remaining: u64,
+    expected: u32,
+    crc: crc32fast::Hasher,
+}
+
+fn zip_image(source: BufReader<File>) -> io::Result<ZipImage> {
+    let mut archive = zip::ZipArchive::new(source)?;
+    if archive.len() != 1 {
+        return Err(invalid("expected one file in zip archive"));
+    }
+    let entry = archive.by_index_raw(0)?;
+    if !entry.is_file() || entry.encrypted() {
+        return Err(invalid("expected an unencrypted file in zip archive"));
+    }
+    let offset = entry
+        .data_start()
+        .ok_or_else(|| invalid("missing zip data offset"))?;
+    let size = entry.compressed_size();
+    let method = entry.compression();
+    let remaining = entry.size();
+    let expected = entry.crc32();
+    drop(entry);
+    let mut source = archive.into_inner();
+    source.seek(SeekFrom::Start(offset))?;
+    let data = source.take(size);
+    Ok(ZipImage {
+        data: match method {
+            zip::CompressionMethod::Stored => Box::new(data),
+            zip::CompressionMethod::Deflated => Box::new(flate2::read::DeflateDecoder::new(data)),
+            _ => return Err(invalid("unsupported zip compression method")),
+        },
+        remaining,
+        expected,
+        crc: crc32fast::Hasher::new(),
+    })
+}
+
+impl Read for ZipImage {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.data.read(buf)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(n as u64)
+            .ok_or_else(|| invalid("zip entry exceeds declared length"))?;
+        self.crc.update(&buf[..n]);
+        if n == 0
+            && !buf.is_empty()
+            && (self.remaining != 0 || self.crc.clone().finalize() != self.expected)
+        {
+            return Err(invalid("zip entry length or checksum mismatch"));
+        }
+        Ok(n)
     }
 }
