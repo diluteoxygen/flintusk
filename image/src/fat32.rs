@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 #[cfg(windows)]
@@ -157,16 +157,83 @@ pub fn format_fat32(file: &mut File, offset: u64, capacity: u64) -> io::Result<F
     Ok(layout)
 }
 
+/// Sequential writer for a caller-allocated contiguous FAT32 data region.
+/// Offsets and capacity are in bytes. The caller must ensure that the region
+/// belongs to the intended file and that the backing file's contents, length and
+/// access flags are exclusively controlled throughout the write. Positional
+/// writes tolerate shared cursor movement, but may move the cursor on Windows.
+/// A write exceeding the remaining capacity fails before writing any bytes of
+/// that buffer. Earlier successful writes remain in the region.
+#[derive(Debug)]
+pub struct Fat32DataWriter<'a> {
+    file: &'a File,
+    position: u64,
+    end: u64,
+}
+
+impl<'a> Fat32DataWriter<'a> {
+    pub fn new(file: &'a File, offset: u64, capacity: u64) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a regular file",
+            ));
+        }
+        let end = offset
+            .checked_add(capacity)
+            .filter(|&end| end <= metadata.len())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "data region outside the file")
+            })?;
+        if is_append_mode(file)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot write data with an append-mode file handle",
+            ));
+        }
+        Ok(Self {
+            file,
+            position: offset,
+            end,
+        })
+    }
+}
+
+impl Write for Fat32DataWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.end - self.position {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "write exceeds FAT32 data region capacity",
+            ));
+        }
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let written = write_at(self.file, bytes, self.position)?;
+        self.position += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn write_at(file: &File, bytes: &[u8], position: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    return file.write_at(bytes, position);
+    #[cfg(windows)]
+    return file.seek_write(bytes, position);
+}
+
 fn write_all_at(file: &File, mut bytes: &[u8], position: &mut u64) -> io::Result<()> {
     position
         .checked_add(bytes.len() as u64)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file write offset overflow"))?;
     while !bytes.is_empty() {
-        #[cfg(unix)]
-        let result = file.write_at(bytes, *position);
-        #[cfg(windows)]
-        let result = file.seek_write(bytes, *position);
-        match result {
+        match write_at(file, bytes, *position) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(written) => {
                 *position += written as u64;

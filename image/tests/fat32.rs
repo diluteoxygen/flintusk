@@ -252,3 +252,127 @@ fn read_at(file: &mut std::fs::File, offset: u64, length: usize) -> Vec<u8> {
     file.read_exact(&mut bytes).unwrap();
     bytes
 }
+
+#[test]
+fn data_writer_rejects_invalid_regions() {
+    use flintusk_image::Fat32DataWriter;
+
+    let mut file = fixture(3 * SECTOR);
+    for (offset, capacity) in [
+        (3 * SECTOR + 1, 0),
+        (2 * SECTOR, SECTOR + 1),
+        (1, u64::MAX),
+        (u64::MAX, 1),
+    ] {
+        assert_eq!(
+            Fat32DataWriter::new(&file, offset, capacity)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    assert_eq!(read_at(&mut file, 0, 1536), vec![0xa5; 1536]);
+    assert_eq!(file.metadata().unwrap().len(), 3 * SECTOR);
+}
+
+#[test]
+fn data_writer_enforces_capacity() {
+    use flintusk_image::Fat32DataWriter;
+    use std::io::{Seek, SeekFrom, Write};
+
+    let mut file = fixture(3 * SECTOR);
+    let mut clone = file.try_clone().unwrap();
+    let mut writer = Fat32DataWriter::new(&file, SECTOR, SECTOR).unwrap();
+    writer.write_all(&[0x11; 100]).unwrap();
+    assert_eq!(
+        writer.write(&[0x22; 413]).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(read_at(&mut clone, SECTOR + 100, 412), vec![0xa5; 412]);
+    clone.seek(SeekFrom::Start(0)).unwrap();
+    writer.write_all(&[0x33; 412]).unwrap();
+    assert_eq!(writer.write(&[]).unwrap(), 0);
+    assert_eq!(
+        writer.write(&[0]).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    writer.flush().unwrap();
+
+    assert_eq!(read_at(&mut file, 0, 512), vec![0xa5; 512]);
+    assert_eq!(read_at(&mut file, SECTOR, 100), vec![0x11; 100]);
+    assert_eq!(read_at(&mut file, SECTOR + 100, 412), vec![0x33; 412]);
+    assert_eq!(read_at(&mut file, 2 * SECTOR, 512), vec![0xa5; 512]);
+    assert_eq!(file.metadata().unwrap().len(), 3 * SECTOR);
+}
+
+#[test]
+fn data_writer_rejects_append_mode() {
+    use flintusk_image::Fat32DataWriter;
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    let mut target = tempfile::NamedTempFile::new().unwrap();
+    target.write_all(&[0xa5; 1024]).unwrap();
+    let file = OpenOptions::new().append(true).open(target.path()).unwrap();
+    assert_eq!(
+        Fat32DataWriter::new(&file, 0, SECTOR).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(std::fs::read(target.path()).unwrap(), vec![0xa5; 1024]);
+}
+
+#[test]
+fn data_writer_copies_iso_file() {
+    use flintusk_image::{Fat32DataWriter, IsoEntry, copy_iso_file};
+    use std::io::{Cursor, Seek};
+
+    const ISO_SECTOR: usize = 2048;
+    let start = 19 * ISO_SECTOR;
+    let payload: Vec<u8> = (0..(2 * 64 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
+    let sectors = (start + payload.len()).div_ceil(ISO_SECTOR);
+    let mut iso = vec![0; sectors * ISO_SECTOR];
+    let pvd = &mut iso[16 * ISO_SECTOR..17 * ISO_SECTOR];
+    pvd[..7].copy_from_slice(b"\x01CD001\x01");
+    pvd[80..84].copy_from_slice(&(sectors as u32).to_le_bytes());
+    pvd[84..88].copy_from_slice(&(sectors as u32).to_be_bytes());
+    for (offset, value) in [(120, 1u16), (124, 1), (128, ISO_SECTOR as u16)] {
+        pvd[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        pvd[offset + 2..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    let root = &mut pvd[156..190];
+    root[0] = 34;
+    root[2..6].copy_from_slice(&18u32.to_le_bytes());
+    root[6..10].copy_from_slice(&18u32.to_be_bytes());
+    root[10..14].copy_from_slice(&(ISO_SECTOR as u32).to_le_bytes());
+    root[14..18].copy_from_slice(&(ISO_SECTOR as u32).to_be_bytes());
+    root[25] = 2;
+    root[28..32].copy_from_slice(&[1, 0, 0, 1]);
+    root[32] = 1;
+    iso[17 * ISO_SECTOR..17 * ISO_SECTOR + 7].copy_from_slice(b"\xffCD001\x01");
+    iso[start..start + payload.len()].copy_from_slice(&payload);
+
+    for capacity in [0, payload.len() as u64] {
+        let mut source = Cursor::new(&iso);
+        source.set_position(123);
+        let entry = IsoEntry {
+            name: "BOOTX64.EFI;1".into(),
+            offset_bytes: start as u64,
+            size_bytes: capacity,
+            is_dir: false,
+        };
+        let mut file = fixture(2 * SECTOR + capacity);
+        let mut writer = Fat32DataWriter::new(&file, SECTOR, capacity).unwrap();
+        assert_eq!(
+            copy_iso_file(&mut source, &entry, &mut writer).unwrap(),
+            capacity
+        );
+        assert_eq!(source.stream_position().unwrap(), 123);
+        assert_eq!(read_at(&mut file, 0, 512), vec![0xa5; 512]);
+        assert_eq!(
+            read_at(&mut file, SECTOR, capacity as usize),
+            payload[..capacity as usize]
+        );
+        assert_eq!(read_at(&mut file, SECTOR + capacity, 512), vec![0xa5; 512]);
+        assert_eq!(file.metadata().unwrap().len(), 2 * SECTOR + capacity);
+    }
+}
