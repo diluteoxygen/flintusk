@@ -131,6 +131,32 @@ fn refuses_unsafe_and_oversized_images_before_writing() {
 }
 
 #[test]
+fn rejects_unknown_length_image_when_final_padding_exceeds_capacity() {
+    let chunk = 4 * 1024 * 1024;
+    let capacity = chunk + 511;
+    let sentinel = 0xa5;
+    let input = vec![0x3c; chunk + 1];
+    let mut target = Target::new(capacity as u64);
+    target.alignment = 512;
+    target.file.write_all(&vec![sentinel; capacity]).unwrap();
+
+    let options = Options {
+        expected_bytes: None,
+        alignment: 512,
+        ..Options::default()
+    };
+    let error = target.copy(&input, options).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(target.file.metadata().unwrap().len(), capacity as u64);
+
+    target.file.rewind().unwrap();
+    let mut output = Vec::new();
+    target.file.read_to_end(&mut output).unwrap();
+    assert_eq!(&output[..chunk], &input[..chunk]);
+    assert_eq!(&output[chunk..], &[sentinel; 511]);
+}
+
+#[test]
 fn rejects_empty_and_incorrectly_sized_streams() {
     for data in [b"".as_slice(), b"abc", b"abcde"] {
         let mut target = Target::new(16);
