@@ -66,6 +66,8 @@ fn invalid_capacities() {
         START * SECTOR,
         (START + 1) * SECTOR - 1,
         (START + 1) * SECTOR + 1,
+        (START + MIN_FAT32_SECTORS) * SECTOR - 1,
+        (START + MIN_FAT32_SECTORS) * SECTOR + 1,
         (MAX_SECTORS + 1) * SECTOR,
         (MAX_SECTORS + START) * SECTOR,
         u64::MAX,
