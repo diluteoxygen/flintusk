@@ -1,0 +1,9 @@
+[package]
+name = "flintusk-writer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flintusk-core.workspace = true
+flintusk-image.workspace = true
