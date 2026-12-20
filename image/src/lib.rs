@@ -3,8 +3,10 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
 use std::path::Path;
+mod fat32;
 mod iso;
 mod partition;
+pub use fat32::{Fat32Layout, fat32_layout};
 pub use iso::{IsoLayout, detect_iso};
 pub use partition::{GptLayout, build_gpt, build_mbr};
 
