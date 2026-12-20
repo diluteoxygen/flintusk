@@ -1,5 +1,5 @@
 use crate::invalid;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 const SECTOR: u64 = 2048;
 const DESCRIPTORS: u64 = 16 * SECTOR;
@@ -180,18 +180,7 @@ pub fn read_iso_file<R: Read + Seek>(
 ) -> io::Result<usize> {
     let position = source.stream_position()?;
     let result = (|| {
-        let (volume_size, _) = parse_volume(source)?;
-        if entry.is_dir {
-            return Err(invalid("expected an ISO file"));
-        }
-        if !entry.offset_bytes.is_multiple_of(SECTOR)
-            || entry
-                .offset_bytes
-                .checked_add(entry.size_bytes)
-                .is_none_or(|end| end > volume_size)
-        {
-            return Err(invalid("invalid ISO file extent"));
-        }
+        validate_file_extent(source, entry)?;
         let len = entry
             .size_bytes
             .saturating_sub(offset)
@@ -204,6 +193,50 @@ pub fn read_iso_file<R: Read + Seek>(
     })();
     source.seek(SeekFrom::Start(position))?;
     result
+}
+
+/// Copy a contiguous file entry from the same primary ISO volume to a writer.
+/// Returns the number of bytes copied, using a fixed-size buffer.
+/// Rejects directories and invalid extents before writing. Restores the original
+/// source position on success or error. The destination may be partially written
+/// on an I/O error.
+pub fn copy_iso_file<R: Read + Seek, W: Write>(
+    source: &mut R,
+    entry: &IsoEntry,
+    destination: &mut W,
+) -> io::Result<u64> {
+    let position = source.stream_position()?;
+    let result = (|| {
+        validate_file_extent(source, entry)?;
+        source.seek(SeekFrom::Start(entry.offset_bytes))?;
+        let mut remaining = entry.size_bytes;
+        let mut buffer = [0; 64 * 1024];
+        while remaining != 0 {
+            let len = remaining.min(buffer.len() as u64) as usize;
+            source.read_exact(&mut buffer[..len])?;
+            destination.write_all(&buffer[..len])?;
+            remaining -= len as u64;
+        }
+        Ok(entry.size_bytes)
+    })();
+    source.seek(SeekFrom::Start(position))?;
+    result
+}
+
+fn validate_file_extent<R: Read + Seek>(source: &mut R, entry: &IsoEntry) -> io::Result<()> {
+    let (volume_size, _) = parse_volume(source)?;
+    if entry.is_dir {
+        return Err(invalid("expected an ISO file"));
+    }
+    if !entry.offset_bytes.is_multiple_of(SECTOR)
+        || entry
+            .offset_bytes
+            .checked_add(entry.size_bytes)
+            .is_none_or(|end| end > volume_size)
+    {
+        return Err(invalid("invalid ISO file extent"));
+    }
+    Ok(())
 }
 
 fn both32(field: &[u8]) -> io::Result<u32> {

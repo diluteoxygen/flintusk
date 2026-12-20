@@ -770,3 +770,143 @@ fn invalid_uefi_path_extents() {
         );
     }
 }
+
+#[test]
+fn copies_large_iso_file_exactly() {
+    use flintusk_image::{copy_iso_file, read_iso_root};
+    use std::io::Read;
+    let mut bytes = root_fixture();
+    let start = 22 * SECTOR;
+    let len: usize = 1024 * 1024 + 17;
+    let next = start + len.div_ceil(SECTOR) * SECTOR;
+    bytes.resize(next + SECTOR, 0xee);
+    let sectors = bytes.len() / SECTOR;
+    both32(
+        &mut bytes[16 * SECTOR + 80..16 * SECTOR + 88],
+        sectors as u32,
+    );
+    both32(&mut bytes[19 * SECTOR + 10..19 * SECTOR + 18], len as u32);
+    for (index, byte) in bytes[start..start + len].iter_mut().enumerate() {
+        *byte = (index % 251) as u8;
+    }
+    let mut source = file(&bytes);
+    let entry = &read_iso_root(&mut source).unwrap()[2];
+    let position = bytes.len() as u64 + 123;
+    source.seek(SeekFrom::Start(position)).unwrap();
+    let mut destination = file(b"");
+    assert_eq!(
+        copy_iso_file(&mut source, entry, &mut destination).unwrap(),
+        len as u64
+    );
+    assert_eq!(source.stream_position().unwrap(), position);
+    destination.rewind().unwrap();
+    let mut copied = Vec::new();
+    destination.read_to_end(&mut copied).unwrap();
+    assert_eq!(copied, bytes[start..start + len]);
+}
+
+#[test]
+fn copies_empty_and_adjacent_iso_files() {
+    use flintusk_image::{copy_iso_file, read_iso_root};
+    let mut source = file(&content_fixture());
+    let entries = read_iso_root(&mut source).unwrap();
+    source.seek(SeekFrom::Start(123)).unwrap();
+    for (index, expected) in [
+        (1, b"hello, world!".as_slice()),
+        (2, &[0xff; 4096]),
+        (3, &[0xaa; 16]),
+        (4, b""),
+    ] {
+        let mut destination = vec![0x55];
+        assert_eq!(
+            copy_iso_file(&mut source, &entries[index], &mut destination).unwrap(),
+            expected.len() as u64
+        );
+        assert_eq!(destination[0], 0x55);
+        assert_eq!(&destination[1..], expected);
+        assert_eq!(source.stream_position().unwrap(), 123);
+    }
+}
+
+#[test]
+fn copy_rejects_invalid_iso_extents_before_writing() {
+    use flintusk_image::{copy_iso_file, read_iso_root};
+    use std::io::ErrorKind::InvalidData;
+    let mut bytes = content_fixture();
+    let mut source = file(&bytes);
+    let entries = read_iso_root(&mut source).unwrap();
+    bytes.resize(26 * SECTOR, 0);
+    let mut source = file(&bytes);
+    let mut invalid_entries = vec![entries[0].clone()];
+    for (offset, size) in [
+        (21 * 2048 + 1, 13),
+        (25 * 2048, 1),
+        (26 * 2048, 0),
+        (u64::MAX - 2047, 2048),
+        (21 * 2048, u64::MAX),
+    ] {
+        let mut entry = entries[1].clone();
+        entry.offset_bytes = offset;
+        entry.size_bytes = size;
+        invalid_entries.push(entry);
+    }
+    source.seek(SeekFrom::Start(123)).unwrap();
+    for entry in invalid_entries {
+        let mut destination = Vec::new();
+        assert_eq!(
+            copy_iso_file(&mut source, &entry, &mut destination)
+                .unwrap_err()
+                .kind(),
+            InvalidData
+        );
+        assert!(destination.is_empty());
+        assert_eq!(source.stream_position().unwrap(), 123);
+    }
+}
+
+#[test]
+fn copy_rejects_truncated_iso() {
+    use flintusk_image::{copy_iso_file, read_iso_root};
+    let bytes = content_fixture();
+    let entries = read_iso_root(&mut file(&bytes)).unwrap();
+    let mut source = file(&bytes[..21 * SECTOR + 12]);
+    source.seek(SeekFrom::Start(123)).unwrap();
+    let mut destination = Vec::new();
+    assert!(copy_iso_file(&mut source, &entries[1], &mut destination).is_err());
+    assert!(destination.is_empty());
+    assert_eq!(source.stream_position().unwrap(), 123);
+}
+
+#[test]
+fn copy_propagates_destination_errors_and_restores_position() {
+    use flintusk_image::{copy_iso_file, read_iso_root};
+    use std::io::{self, ErrorKind};
+    struct FailingWriter(usize);
+    impl Write for FailingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.0 == 0 {
+                return Err(io::Error::new(ErrorKind::BrokenPipe, "destination failed"));
+            }
+            let count = self.0.min(bytes.len());
+            self.0 -= count;
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut source = file(&content_fixture());
+    let entries = read_iso_root(&mut source).unwrap();
+    source.seek(SeekFrom::Start(123)).unwrap();
+    for limit in [0, 5] {
+        let mut destination = FailingWriter(limit);
+        assert_eq!(
+            copy_iso_file(&mut source, &entries[1], &mut destination)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::BrokenPipe
+        );
+        assert_eq!(destination.0, 0);
+        assert_eq!(source.stream_position().unwrap(), 123);
+    }
+}
