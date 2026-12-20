@@ -1,4 +1,5 @@
-use std::io;
+use std::fs::File;
+use std::io::{self, Seek, SeekFrom, Write};
 
 const SECTOR_SIZE: u64 = 512;
 const RESERVED_SECTORS: u16 = 32;
@@ -72,4 +73,94 @@ pub fn fat32_layout(capacity: u64) -> io::Result<Fat32Layout> {
 
 fn too_small() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "partition too small for FAT32")
+}
+
+/// Format a sector-aligned partition within an existing regular file.
+/// Offsets and capacity are in bytes. Only filesystem metadata and the root
+/// cluster are initialized. Invalid geometry is rejected before any writes.
+pub fn format_fat32(file: &mut File, offset: u64, capacity: u64) -> io::Result<Fat32Layout> {
+    let layout = fat32_layout(capacity)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    if !offset.is_multiple_of(SECTOR_SIZE)
+        || offset
+            .checked_add(capacity)
+            .is_none_or(|end| end > metadata.len())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "partition is misaligned or outside the file",
+        ));
+    }
+    let hidden_sectors = u32::try_from(offset / SECTOR_SIZE).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "partition offset exceeds FAT32 limit",
+        )
+    })?;
+
+    let boot = boot_sector(layout, hidden_sectors);
+    let mut info = [0; 512];
+    info[..4].copy_from_slice(&0x4161_5252u32.to_le_bytes());
+    info[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes());
+    info[488..492].copy_from_slice(&(layout.cluster_count - 1).to_le_bytes());
+    info[492..496].copy_from_slice(&3u32.to_le_bytes());
+    info[508..].copy_from_slice(&0xaa55_0000u32.to_le_bytes());
+
+    let mut reserved = [0; RESERVED_SECTORS as usize * 512];
+    for start in [0, 6 * 512] {
+        reserved[start..start + 512].copy_from_slice(&boot);
+        reserved[start + 512..start + 1024].copy_from_slice(&info);
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(&reserved)?;
+
+    let mut first_fat_sector = [0; 512];
+    first_fat_sector[..4].copy_from_slice(&0x0fff_fff8u32.to_le_bytes());
+    first_fat_sector[4..8].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+    first_fat_sector[8..12].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+    let zeros = [0; 32 * 1024];
+    for _ in 0..layout.fat_count {
+        file.write_all(&first_fat_sector)?;
+        let mut remaining = u64::from(layout.sectors_per_fat - 1) * SECTOR_SIZE;
+        while remaining > 0 {
+            let chunk = remaining.min(zeros.len() as u64) as usize;
+            file.write_all(&zeros[..chunk])?;
+            remaining -= chunk as u64;
+        }
+    }
+    file.write_all(&zeros[..usize::from(layout.sectors_per_cluster) * 512])?;
+    Ok(layout)
+}
+
+fn boot_sector(layout: Fat32Layout, hidden_sectors: u32) -> [u8; 512] {
+    let mut boot = [0; 512];
+    boot[..3].copy_from_slice(&[0xeb, 0x58, 0x90]);
+    boot[3..11].copy_from_slice(b"MSWIN4.1");
+    boot[11..13].copy_from_slice(&(SECTOR_SIZE as u16).to_le_bytes());
+    boot[13] = layout.sectors_per_cluster;
+    boot[14..16].copy_from_slice(&layout.reserved_sectors.to_le_bytes());
+    boot[16] = layout.fat_count;
+    boot[21] = 0xf8;
+    boot[24..26].copy_from_slice(&63u16.to_le_bytes());
+    boot[26..28].copy_from_slice(&255u16.to_le_bytes());
+    boot[28..32].copy_from_slice(&hidden_sectors.to_le_bytes());
+    boot[32..36].copy_from_slice(&layout.total_sectors.to_le_bytes());
+    boot[36..40].copy_from_slice(&layout.sectors_per_fat.to_le_bytes());
+    boot[44..48].copy_from_slice(&2u32.to_le_bytes());
+    boot[48..50].copy_from_slice(&1u16.to_le_bytes());
+    boot[50..52].copy_from_slice(&6u16.to_le_bytes());
+    boot[64] = 0x80;
+    boot[66] = 0x29;
+    boot[71..82].copy_from_slice(b"NO NAME    ");
+    boot[82..90].copy_from_slice(b"FAT32   ");
+    // Stop execution if booted before any bootloader is installed.
+    boot[90..92].copy_from_slice(&[0xeb, 0xfe]);
+    boot[510..].copy_from_slice(&[0x55, 0xaa]);
+    boot
 }

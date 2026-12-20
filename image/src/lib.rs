@@ -6,7 +6,7 @@ use std::path::Path;
 mod fat32;
 mod iso;
 mod partition;
-pub use fat32::{Fat32Layout, fat32_layout};
+pub use fat32::{Fat32Layout, fat32_layout, format_fat32};
 pub use iso::{IsoLayout, detect_iso};
 pub use partition::{GptLayout, build_gpt, build_mbr};
 

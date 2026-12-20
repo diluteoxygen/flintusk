@@ -81,3 +81,117 @@ fn cluster_limit_changes_cluster_size() {
     assert_layout(last_single_sector_cluster);
     assert_layout(last_single_sector_cluster + 1);
 }
+
+#[test]
+fn formats_minimum_partition() {
+    use flintusk_image::format_fat32;
+
+    let offset = 2048 * SECTOR;
+    let capacity = MIN_SECTORS * SECTOR;
+    let mut file = fixture(offset + capacity + SECTOR);
+    let layout = format_fat32(&mut file, offset, capacity).unwrap();
+    assert_eq!(layout, fat32_layout(capacity).unwrap());
+
+    let boot = read_at(&mut file, offset, 512);
+    assert_eq!(&boot[510..], &[0x55, 0xaa]);
+    assert_eq!(&boot[11..13], &512u16.to_le_bytes());
+    assert_eq!(boot[13], 1);
+    assert_eq!(&boot[14..16], &32u16.to_le_bytes());
+    assert_eq!(boot[16], 2);
+    assert_eq!(&boot[17..21], &[0; 4]);
+    assert_eq!(boot[21], 0xf8);
+    assert_eq!(&boot[22..24], &[0; 2]);
+    assert_eq!(&boot[28..32], &2048u32.to_le_bytes());
+    assert_eq!(&boot[32..36], &(MIN_SECTORS as u32).to_le_bytes());
+    assert_eq!(&boot[36..40], &512u32.to_le_bytes());
+    assert_eq!(&boot[40..44], &[0; 4]);
+    assert_eq!(&boot[44..48], &2u32.to_le_bytes());
+    assert_eq!(&boot[48..50], &1u16.to_le_bytes());
+    assert_eq!(&boot[50..52], &6u16.to_le_bytes());
+    assert_eq!(boot[66], 0x29);
+    assert_eq!(&boot[82..90], b"FAT32   ");
+    assert_eq!(read_at(&mut file, offset + 6 * SECTOR, 512), boot);
+
+    let info = read_at(&mut file, offset + SECTOR, 512);
+    assert_eq!(&info[..4], &0x4161_5252u32.to_le_bytes());
+    assert_eq!(&info[484..488], &0x6141_7272u32.to_le_bytes());
+    assert_eq!(&info[488..492], &65_524u32.to_le_bytes());
+    assert_eq!(&info[492..496], &3u32.to_le_bytes());
+    assert_eq!(&info[508..], &0xaa55_0000u32.to_le_bytes());
+    assert_eq!(read_at(&mut file, offset + 7 * SECTOR, 512), info);
+
+    let fat_len = 512 * 512;
+    let fat = read_at(&mut file, offset + 32 * SECTOR, fat_len);
+    assert_eq!(fat, read_at(&mut file, offset + 544 * SECTOR, fat_len));
+    assert_eq!(&fat[..4], &0x0fff_fff8u32.to_le_bytes());
+    assert_eq!(&fat[4..8], &0x0fff_ffffu32.to_le_bytes());
+    assert_eq!(&fat[8..12], &0x0fff_ffffu32.to_le_bytes());
+    assert!(fat[12..].iter().all(|&byte| byte == 0));
+    assert_eq!(
+        read_at(&mut file, offset + 1056 * SECTOR, 512),
+        vec![0; 512]
+    );
+
+    assert!(
+        read_at(&mut file, 0, offset as usize)
+            .iter()
+            .all(|&byte| byte == 0xa5)
+    );
+    assert_eq!(
+        read_at(&mut file, offset + 1057 * SECTOR, 512),
+        vec![0xa5; 512]
+    );
+    assert_eq!(read_at(&mut file, offset + capacity, 512), vec![0xa5; 512]);
+    assert_eq!(file.metadata().unwrap().len(), offset + capacity + SECTOR);
+}
+
+#[test]
+fn invalid_format_leaves_file_unchanged() {
+    use flintusk_image::format_fat32;
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let size = capacity + 2 * SECTOR;
+    let mut file = fixture(size);
+    for (offset, length) in [
+        (0, capacity - SECTOR),
+        (1, capacity),
+        (0, capacity - 1),
+        (0, capacity + 1),
+        (3 * SECTOR, capacity),
+        (u64::MAX - SECTOR + 1, capacity),
+        (0, (u64::from(u32::MAX) + 1) * SECTOR),
+    ] {
+        assert_eq!(
+            format_fat32(&mut file, offset, length).unwrap_err().kind(),
+            ErrorKind::InvalidInput,
+            "offset {offset}, length {length}"
+        );
+        assert_eq!(file.metadata().unwrap().len(), size);
+        assert!(
+            read_at(&mut file, 0, size as usize)
+                .iter()
+                .all(|&byte| byte == 0xa5)
+        );
+    }
+}
+
+fn fixture(size: u64) -> std::fs::File {
+    use std::io::Write;
+    let mut file = tempfile::tempfile().unwrap();
+    let buffer = [0xa5; 64 * 1024];
+    let mut remaining = size;
+    while remaining > 0 {
+        let chunk = remaining.min(buffer.len() as u64) as usize;
+        file.write_all(&buffer[..chunk]).unwrap();
+        remaining -= chunk as u64;
+    }
+    file
+}
+
+fn read_at(file: &mut std::fs::File, offset: u64, length: usize) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    let mut bytes = vec![0; length];
+    file.read_exact(&mut bytes).unwrap();
+    bytes
+}
