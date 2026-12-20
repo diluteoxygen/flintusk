@@ -437,3 +437,161 @@ fn unsafe_root_identifiers() {
         vec![Err(std::io::ErrorKind::InvalidData); names.len()]
     );
 }
+
+fn nested_fixture() -> Vec<u8> {
+    let mut bytes = root_fixture();
+    bytes[18 * SECTOR + 68..19 * SECTOR].fill(0);
+    for (block, records) in [
+        (18, vec![record(b"EFI", 20, 2048, 2)]),
+        (
+            20,
+            vec![
+                record(&[0], 20, 2048, 2),
+                record(&[1], 18, 4096, 2),
+                record(b"BOOT", 21, 2048, 2),
+                record(b"EMPTY", 22, 2048, 2),
+            ],
+        ),
+        (
+            21,
+            vec![
+                record(&[0], 21, 2048, 2),
+                record(&[1], 20, 2048, 2),
+                record(b"BOOTX64.EFI;1", 23, 12, 0),
+            ],
+        ),
+        (
+            22,
+            vec![record(&[0], 22, 2048, 2), record(&[1], 20, 2048, 2)],
+        ),
+    ] {
+        let mut offset = block * SECTOR + if block == 18 { 68 } else { 0 };
+        for entry in records {
+            bytes[offset..offset + entry.len()].copy_from_slice(&entry);
+            offset += entry.len();
+        }
+    }
+    bytes
+}
+
+#[test]
+fn nested_directories_and_position() {
+    use flintusk_image::{IsoEntry, read_iso_directory, read_iso_root};
+    let mut source = file(&nested_fixture());
+    source.seek(SeekFrom::Start(123)).unwrap();
+    let root = read_iso_root(&mut source).unwrap();
+    assert_eq!(root[0].name, "EFI");
+    let efi = read_iso_directory(&mut source, &root[0]).unwrap();
+    assert_eq!(source.stream_position().unwrap(), 123);
+    assert_eq!(
+        efi.iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        ["BOOT", "EMPTY"]
+    );
+    let boot = read_iso_directory(&mut source, &efi[0]).unwrap();
+    assert_eq!(
+        boot,
+        [IsoEntry {
+            name: "BOOTX64.EFI;1".into(),
+            offset_bytes: 23 * 2048,
+            size_bytes: 12,
+            is_dir: false,
+        }]
+    );
+    assert!(read_iso_directory(&mut source, &efi[1]).unwrap().is_empty());
+    assert_eq!(source.stream_position().unwrap(), 123);
+    assert!(read_iso_directory(&mut source, &boot[0]).is_err());
+    assert_eq!(source.stream_position().unwrap(), 123);
+}
+
+#[test]
+fn invalid_subdirectory_records_preserve_position() {
+    use flintusk_image::{read_iso_directory, read_iso_root};
+    use std::io::ErrorKind::InvalidData;
+    let valid = nested_fixture();
+    let offset = 20 * SECTOR + 68;
+    let mut cases = Vec::new();
+    for (relative, value) in [(0, 1), (0, 255), (6, 1), (32, 0), (32, 255), (25, 128)] {
+        let mut bytes = valid.clone();
+        bytes[offset + relative] = value;
+        cases.push(bytes);
+    }
+    let mut beyond = valid.clone();
+    both32(&mut beyond[offset + 2..offset + 10], 24);
+    cases.push(beyond);
+    for name in [b".".as_slice(), b"..", b"A/B", b"A\\B", b"/", b"\\"] {
+        let mut bytes = valid.clone();
+        bytes[offset..21 * SECTOR].fill(0);
+        let entry = record(name, 21, 2048, 2);
+        bytes[offset..offset + entry.len()].copy_from_slice(&entry);
+        cases.push(bytes);
+    }
+    for bytes in cases {
+        let mut source = file(&bytes);
+        let root = read_iso_root(&mut source).unwrap();
+        source.seek(SeekFrom::Start(123)).unwrap();
+        assert_eq!(
+            read_iso_directory(&mut source, &root[0])
+                .unwrap_err()
+                .kind(),
+            InvalidData
+        );
+        assert_eq!(source.stream_position().unwrap(), 123);
+    }
+}
+
+#[test]
+fn invalid_subdirectory_extent_preserves_position() {
+    use flintusk_image::{read_iso_directory, read_iso_root};
+    let mut source = file(&nested_fixture());
+    let root = read_iso_root(&mut source).unwrap();
+    source.seek(SeekFrom::Start(123)).unwrap();
+    for (offset, size) in [
+        (24 * 2048, 2048),
+        (20 * 2048 + 1, 2048),
+        (u64::MAX, 2048),
+        (20 * 2048, u64::MAX),
+        (20 * 2048, 0),
+    ] {
+        let mut entry = root[0].clone();
+        entry.offset_bytes = offset;
+        entry.size_bytes = size;
+        assert!(read_iso_directory(&mut source, &entry).is_err());
+        assert_eq!(source.stream_position().unwrap(), 123);
+    }
+}
+
+#[test]
+fn subdirectory_limits() {
+    use flintusk_image::{IsoEntry, read_iso_directory};
+    let read = |bytes: Vec<u8>, size: usize| {
+        let mut source = file(&bytes);
+        let entry = IsoEntry {
+            name: "SUB".into(),
+            offset_bytes: 18 * 2048,
+            size_bytes: size as u64,
+            is_dir: true,
+        };
+        source.seek(SeekFrom::Start(123)).unwrap();
+        let result = read_iso_directory(&mut source, &entry);
+        assert_eq!(source.stream_position().unwrap(), 123);
+        result
+    };
+    assert!(
+        read(sized_root(MAX_ROOT_BYTES), MAX_ROOT_BYTES)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(read(sized_root(MAX_ROOT_BYTES + 1), MAX_ROOT_BYTES + 1).is_err());
+    for count in [MAX_ROOT_ENTRIES, MAX_ROOT_ENTRIES + 1] {
+        let bytes = populated_root(count);
+        let size = bytes.len() - 18 * SECTOR;
+        let result = read(bytes, size);
+        if count == MAX_ROOT_ENTRIES {
+            assert_eq!(result.unwrap().len(), count);
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}

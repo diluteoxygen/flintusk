@@ -7,7 +7,7 @@ mod fat32;
 mod iso;
 mod partition;
 pub use fat32::{Fat32Layout, fat32_layout, format_fat32};
-pub use iso::{IsoEntry, IsoLayout, detect_iso, read_iso_root};
+pub use iso::{IsoEntry, IsoLayout, detect_iso, read_iso_directory, read_iso_root};
 pub use partition::{GptLayout, build_gpt, build_mbr};
 
 #[derive(Debug, Clone, Copy)]

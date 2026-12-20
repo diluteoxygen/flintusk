@@ -3,8 +3,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 const SECTOR: u64 = 2048;
 const DESCRIPTORS: u64 = 16 * SECTOR;
-const MAX_ROOT_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_ROOT_ENTRIES: usize = 100_000;
+const MAX_DIRECTORY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DIRECTORY_ENTRIES: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsoLayout {
@@ -126,6 +126,20 @@ pub fn read_iso_root<R: Read + Seek>(source: &mut R) -> io::Result<Vec<IsoEntry>
     result
 }
 
+/// Read one directory identified by an entry from the same primary ISO volume.
+/// Uses the same record validation and limits as [read_iso_root].
+/// Restores the original stream position on success or error.
+pub fn read_iso_directory<R: Read + Seek>(
+    source: &mut R,
+    directory: &IsoEntry,
+) -> io::Result<Vec<IsoEntry>> {
+    let position = source.stream_position()?;
+    let result = parse_volume(source)
+        .and_then(|(volume_size, _)| parse_directory(source, directory, volume_size));
+    source.seek(SeekFrom::Start(position))?;
+    result
+}
+
 fn both32(field: &[u8]) -> io::Result<u32> {
     let little = u32::from_le_bytes(field[..4].try_into().unwrap());
     let big = u32::from_be_bytes(field[4..8].try_into().unwrap());
@@ -188,6 +202,11 @@ fn parse_record(record: &[u8], volume_size: u64) -> io::Result<IsoEntry> {
 }
 
 fn parse_root<R: Read + Seek>(source: &mut R) -> io::Result<Vec<IsoEntry>> {
+    let (volume_size, root) = parse_volume(source)?;
+    parse_directory(source, &root, volume_size)
+}
+
+fn parse_volume<R: Read + Seek>(source: &mut R) -> io::Result<(u64, IsoEntry)> {
     let size = source.seek(SeekFrom::End(0))?;
     let primary = primary_descriptor(source, size)?;
     if u64::from(both16(&primary[128..132])?) != SECTOR
@@ -208,12 +227,31 @@ fn parse_root<R: Read + Seek>(source: &mut R) -> io::Result<Vec<IsoEntry>> {
     if !root.is_dir || root.size_bytes == 0 {
         return Err(invalid("invalid ISO root directory"));
     }
-    if root.size_bytes > MAX_ROOT_BYTES {
-        return Err(invalid("ISO root directory exceeds byte limit"));
+    Ok((volume_size, root))
+}
+
+fn parse_directory<R: Read + Seek>(
+    source: &mut R,
+    directory: &IsoEntry,
+    volume_size: u64,
+) -> io::Result<Vec<IsoEntry>> {
+    if !directory.is_dir || directory.size_bytes == 0 {
+        return Err(invalid("invalid ISO directory"));
     }
-    source.seek(SeekFrom::Start(root.offset_bytes))?;
+    if !directory.offset_bytes.is_multiple_of(SECTOR)
+        || directory
+            .offset_bytes
+            .checked_add(directory.size_bytes)
+            .is_none_or(|end| end > volume_size)
+    {
+        return Err(invalid("invalid ISO directory extent"));
+    }
+    if directory.size_bytes > MAX_DIRECTORY_BYTES {
+        return Err(invalid("ISO directory exceeds byte limit"));
+    }
+    source.seek(SeekFrom::Start(directory.offset_bytes))?;
     let mut entries = Vec::new();
-    let mut remaining = root.size_bytes;
+    let mut remaining = directory.size_bytes;
     let mut block = [0; SECTOR as usize];
     while remaining != 0 {
         let len = remaining.min(SECTOR) as usize;
@@ -231,8 +269,8 @@ fn parse_root<R: Read + Seek>(source: &mut R) -> io::Result<Vec<IsoEntry>> {
                 .ok_or_else(|| invalid("truncated ISO directory record"))?;
             let entry = parse_record(record, volume_size)?;
             if !matches!(&record[33..33 + usize::from(record[32])], [0] | [1]) {
-                if entries.len() == MAX_ROOT_ENTRIES {
-                    return Err(invalid("ISO root directory exceeds entry limit"));
+                if entries.len() == MAX_DIRECTORY_ENTRIES {
+                    return Err(invalid("ISO directory exceeds entry limit"));
                 }
                 entries.push(entry);
             }
