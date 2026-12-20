@@ -973,3 +973,125 @@ fn root_subdirectory_rejections_leave_image_unchanged() {
     assert!(read_at(&mut file, 0, original.len()) == original);
     assert_extraction_bounds(&mut file, capacity);
 }
+
+#[test]
+fn creates_nested_fat32_directories() {
+    use flintusk_image::{create_fat32_directory, format_fat32};
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let mut file = fixture(capacity + 2 * SECTOR);
+    let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let root = SECTOR + u64::from(layout.first_data_sector) * SECTOR;
+    let efi = create_fat32_directory(&file, SECTOR, capacity, 2, "EFI").unwrap();
+    let boot = create_fat32_directory(&file, SECTOR, capacity, efi, "BOOT").unwrap();
+    assert_eq!((efi, boot), (3, 4));
+
+    let entry = |name: &[u8; 11], cluster: u32| {
+        let mut entry = [0; 32];
+        entry[..11].copy_from_slice(name);
+        entry[11] = 0x10;
+        entry[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+        entry[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
+        entry
+    };
+    let mut expected = vec![0; 512];
+    expected[..32].copy_from_slice(&entry(b"EFI        ", efi));
+    assert_eq!(read_at(&mut file, root, 512), expected);
+    expected[..32].copy_from_slice(&entry(b".          ", efi));
+    expected[32..64].copy_from_slice(&entry(b"..         ", 0));
+    expected[64..96].copy_from_slice(&entry(b"BOOT       ", boot));
+    assert_eq!(read_at(&mut file, root + SECTOR, 512), expected);
+    expected[..32].copy_from_slice(&entry(b".          ", boot));
+    expected[32..64].copy_from_slice(&entry(b"..         ", efi));
+    expected[64..96].fill(0);
+    assert_eq!(read_at(&mut file, root + 2 * SECTOR, 512), expected);
+    assert_eq!(read_at(&mut file, root + 3 * SECTOR, 512), vec![0xa5; 512]);
+    for fat in [32, 32 + u64::from(layout.sectors_per_fat)] {
+        assert_eq!(
+            read_at(&mut file, SECTOR + fat * SECTOR + 8, 16),
+            [
+                0xff, 0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0x0f, 0, 0, 0, 0
+            ]
+        );
+    }
+    for sector in [1, 7] {
+        let info = read_at(&mut file, SECTOR + sector * SECTOR + 488, 8);
+        assert_eq!(&info[..4], &(layout.cluster_count - 3).to_le_bytes());
+        assert_eq!(&info[4..], &5u32.to_le_bytes());
+    }
+    assert_extraction_bounds(&mut file, capacity);
+}
+
+#[test]
+fn nested_directory_rejections_preserve_image() {
+    use flintusk_image::{
+        allocate_fat32, create_fat32_directory, create_fat32_root_entry, format_fat32,
+    };
+    use std::io::{Seek, SeekFrom, Write};
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let size = capacity + 2 * SECTOR;
+    let mut file = fixture(size);
+    let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let root = SECTOR + u64::from(layout.first_data_sector) * SECTOR;
+    let efi = create_fat32_directory(&file, SECTOR, capacity, 2, "EFI").unwrap();
+    let boot = create_fat32_directory(&file, SECTOR, capacity, efi, "BOOT").unwrap();
+    assert_eq!(
+        create_fat32_directory(&file, SECTOR, capacity, boot, "X64").unwrap(),
+        5
+    );
+    let data = allocate_fat32(&file, SECTOR, capacity, 512)
+        .unwrap()
+        .unwrap();
+    create_fat32_root_entry(&file, SECTOR, capacity, "FILE", Some(data), 512).unwrap();
+    // A regular file may contain bytes indistinguishable from directory dot entries.
+    let mut fake = read_at(&mut file, root + SECTOR, 512);
+    fake[26..28].copy_from_slice(&(data.first_cluster as u16).to_le_bytes());
+    file.seek(SeekFrom::Start(data.data_offset)).unwrap();
+    file.write_all(&fake).unwrap();
+    let original = read_at(&mut file, 0, size as usize);
+    for parent in [
+        0,
+        1,
+        data.first_cluster,
+        data.first_cluster + 1,
+        layout.cluster_count + 2,
+        u32::MAX,
+    ] {
+        assert!(create_fat32_directory(&file, SECTOR, capacity, parent, "NEW").is_err());
+        assert!(read_at(&mut file, 0, original.len()) == original);
+    }
+    assert_eq!(
+        create_fat32_directory(&file, SECTOR, capacity, efi, "BOOT")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert!(read_at(&mut file, 0, original.len()) == original);
+    for position in [
+        SECTOR + (32 + u64::from(layout.sectors_per_fat)) * SECTOR + u64::from(efi) * 4,
+        root + SECTOR + 32 + 26,
+        root + 11,
+    ] {
+        let previous = read_at(&mut file, position, 1);
+        file.seek(SeekFrom::Start(position)).unwrap();
+        file.write_all(&[1]).unwrap();
+        let corrupt = read_at(&mut file, 0, size as usize);
+        assert!(create_fat32_directory(&file, SECTOR, capacity, boot, "NEW").is_err());
+        assert!(read_at(&mut file, 0, corrupt.len()) == corrupt);
+        file.seek(SeekFrom::Start(position)).unwrap();
+        file.write_all(&previous).unwrap();
+    }
+    for i in 0..13 {
+        create_fat32_directory(&file, SECTOR, capacity, efi, &format!("D{i}")).unwrap();
+    }
+    let original = read_at(&mut file, 0, size as usize);
+    assert_eq!(
+        create_fat32_directory(&file, SECTOR, capacity, efi, "FULL")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StorageFull
+    );
+    assert!(read_at(&mut file, 0, original.len()) == original);
+    assert_extraction_bounds(&mut file, capacity);
+}

@@ -382,9 +382,9 @@ pub fn create_fat32_root_entry(
 
     let directory = &mut buffer[..cluster_bytes as usize];
     read_exact_at(file, directory, root)?;
-    let slot = root_entry_slot(directory, &name, first)?;
+    let slot = directory_entry_slot(directory, &name, first)?;
     let entry = short_entry(&name, 0x20, first, size);
-    publish_root_entry(file, root, directory, slot, &entry)
+    publish_directory_entry(file, root, directory, slot, &entry)
 }
 
 fn short_entry(name: &[u8; 11], attributes: u8, first: u32, size: u32) -> [u8; 32] {
@@ -397,18 +397,18 @@ fn short_entry(name: &[u8; 11], attributes: u8, first: u32, size: u32) -> [u8; 3
     entry
 }
 
-fn publish_root_entry(
+fn publish_directory_entry(
     file: &File,
-    root: u64,
+    position: u64,
     directory: &[u8],
     slot: usize,
     entry: &[u8; 32],
 ) -> io::Result<()> {
     // Preserve the end marker when consuming an unused slot with stale data after it.
     if directory[slot] == 0 && directory.get(slot + 32).is_some_and(|&byte| byte != 0) {
-        write_all_at(file, &[0], &mut (root + slot as u64 + 32))?;
+        write_all_at(file, &[0], &mut (position + slot as u64 + 32))?;
     }
-    write_all_at(file, entry, &mut (root + slot as u64))
+    write_all_at(file, entry, &mut (position + slot as u64))
 }
 
 /// Create an empty directory in the single-cluster root of a partition made
@@ -422,28 +422,105 @@ pub fn create_fat32_root_directory(
     capacity: u64,
     name: &str,
 ) -> io::Result<()> {
-    let name = short_name(name)?;
-    let (layout, _) = checked_partition(file, offset, capacity)?;
-    let cluster_bytes = usize::from(layout.sectors_per_cluster) * 512;
-    let root = offset + u64::from(layout.first_data_sector) * SECTOR_SIZE;
-    let mut directory = [0; 32 * 1024];
-    let directory = &mut directory[..cluster_bytes];
-    read_exact_at(file, directory, root)?;
-    let slot = root_entry_slot(directory, &name, 0)?;
+    create_fat32_directory(file, offset, capacity, 2, name).map(|_| ())
+}
 
+/// Create an empty directory under an existing single-cluster directory in a
+/// partition made by format_fat32. Parent cluster 2 denotes the root. Returns
+/// the new directory's cluster number for subsequent nested creation.
+/// Names, exclusive access and write error handling follow
+/// create_fat32_root_directory.
+pub fn create_fat32_directory(
+    file: &File,
+    offset: u64,
+    capacity: u64,
+    parent: u32,
+    name: &str,
+) -> io::Result<u32> {
+    let name = short_name(name)?;
+    let (layout, hidden_sectors) = checked_partition(file, offset, capacity)?;
+    let free = allocation_metadata(file, offset, layout, hidden_sectors)?;
+    let cluster_bytes = u64::from(layout.sectors_per_cluster) * SECTOR_SIZE;
+    let root = offset + u64::from(layout.first_data_sector) * SECTOR_SIZE;
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid FAT32 parent directory",
+        )
+    };
+    if parent < 2 || parent >= layout.cluster_count + 2 - free {
+        return Err(invalid());
+    }
+
+    let mut directory = [0; 32 * 1024];
+    let directory = &mut directory[..cluster_bytes as usize];
+    let parent_offset = root + u64::from(parent - 2) * cluster_bytes;
+    read_exact_at(file, directory, parent_offset)?;
+
+    // Verify the parent is reachable from the root through directory entries.
+    // Sequential allocation means each non-root directory predates its children.
+    let mut current = parent;
+    let fat_start = offset + u64::from(layout.reserved_sectors) * SECTOR_SIZE;
+    let fat_bytes = u64::from(layout.sectors_per_fat) * SECTOR_SIZE;
+    while current != 2 {
+        for fat in [fat_start, fat_start + fat_bytes] {
+            let mut link = [0; 4];
+            read_exact_at(file, &mut link, fat + u64::from(current) * 4)?;
+            if link != 0x0fff_ffffu32.to_le_bytes() {
+                return Err(invalid());
+            }
+        }
+        let ancestor = entry_cluster(&directory[32..64]);
+        if directory[..32] != short_entry(b".          ", 0x10, current, 0)
+            || directory[32..64] != short_entry(b"..         ", 0x10, ancestor, 0)
+            || ancestor == 1
+            || ancestor == 2
+            || ancestor >= current
+        {
+            return Err(invalid());
+        }
+        let ancestor = if ancestor == 0 { 2 } else { ancestor };
+        read_exact_at(
+            file,
+            directory,
+            root + u64::from(ancestor - 2) * cluster_bytes,
+        )?;
+        if !directory
+            .chunks_exact(32)
+            .take_while(|entry| entry[0] != 0)
+            .any(|entry| {
+                entry[0] != 0xe5
+                    && entry[0] != b'.'
+                    && entry[11] == 0x10
+                    && entry_cluster(entry) == current
+            })
+        {
+            return Err(invalid());
+        }
+        current = ancestor;
+    }
+    read_exact_at(file, directory, parent_offset)?;
+    let slot = directory_entry_slot(directory, &name, 0)?;
     let chain =
-        allocate_fat32(file, offset, capacity, cluster_bytes as u64)?.expect("nonempty allocation");
+        allocate_fat32(file, offset, capacity, cluster_bytes)?.expect("nonempty allocation");
     let mut child = [0; 32 * 1024];
     child[..32].copy_from_slice(&short_entry(b".          ", 0x10, chain.first_cluster, 0));
     // FAT encodes the root parent as cluster zero, even on FAT32.
-    child[32..64].copy_from_slice(&short_entry(b"..         ", 0x10, 0, 0));
+    let parent_ref = if parent == 2 { 0 } else { parent };
+    child[32..64].copy_from_slice(&short_entry(b"..         ", 0x10, parent_ref, 0));
     let mut position = chain.data_offset;
-    write_all_at(file, &child[..cluster_bytes], &mut position)?;
+    write_all_at(file, &child[..cluster_bytes as usize], &mut position)?;
     let entry = short_entry(&name, 0x10, chain.first_cluster, 0);
-    publish_root_entry(file, root, directory, slot, &entry)
+    publish_directory_entry(file, parent_offset, directory, slot, &entry)?;
+    Ok(chain.first_cluster)
 }
 
-fn root_entry_slot(directory: &[u8], name: &[u8; 11], first: u32) -> io::Result<usize> {
+fn entry_cluster(entry: &[u8]) -> u32 {
+    (u32::from(u16::from_le_bytes([entry[20], entry[21]])) << 16)
+        | u32::from(u16::from_le_bytes([entry[26], entry[27]]))
+}
+
+fn directory_entry_slot(directory: &[u8], name: &[u8; 11], first: u32) -> io::Result<usize> {
     let mut slot = None;
     for (index, entry) in directory.chunks_exact(32).enumerate() {
         match entry[0] {
@@ -462,8 +539,7 @@ fn root_entry_slot(directory: &[u8], name: &[u8; 11], first: u32) -> io::Result<
                         "FAT32 name already exists",
                     ));
                 }
-                let cluster = (u32::from(u16::from_le_bytes([entry[20], entry[21]])) << 16)
-                    | u32::from(u16::from_le_bytes([entry[26], entry[27]]));
+                let cluster = entry_cluster(entry);
                 if first != 0 && cluster == first {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -474,7 +550,7 @@ fn root_entry_slot(directory: &[u8], name: &[u8; 11], first: u32) -> io::Result<
         }
     }
     slot.map(|index| index * 32)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::StorageFull, "FAT32 root directory is full"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::StorageFull, "FAT32 directory is full"))
 }
 
 /// Extract one contiguous ISO file into a formatted FAT32 root under the supplied
@@ -503,7 +579,7 @@ pub fn extract_iso_file_to_fat32<R: Read + Seek>(
     let mut directory = [0; 32 * 1024];
     let directory = &mut directory[..usize::from(layout.sectors_per_cluster) * 512];
     read_exact_at(file, directory, root)?;
-    root_entry_slot(directory, &encoded_name, 0)?;
+    directory_entry_slot(directory, &encoded_name, 0)?;
 
     let allocation = allocate_fat32(file, offset, capacity, entry.size_bytes)?;
     if let Some(chain) = allocation {
