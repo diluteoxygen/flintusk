@@ -7,6 +7,7 @@ fn removable_drive() -> Device {
         size_bytes: 8_u64 << 30,
         system: false,
         mounted: false,
+        unavailable: None,
         removable: true,
     }
 }

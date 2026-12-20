@@ -6,3 +6,7 @@ license.workspace = true
 
 [dependencies]
 flintusk-image.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+flintusk-core.workspace = true
+flintusk-platform.workspace = true

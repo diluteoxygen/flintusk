@@ -14,3 +14,8 @@ pub trait RawDevice: Read + Write + Seek + Send {
 pub trait Formatter {
     fn format_fat32(&self, target: &mut dyn RawDevice, label: &str) -> Result<()>;
 }
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::LinuxDevices;

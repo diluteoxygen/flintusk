@@ -32,6 +32,7 @@ mod tests {
             size_bytes: 512,
             system: false,
             mounted: false,
+            unavailable: None,
             removable: true,
         };
         assert_eq!(check_target(image, &target), Ok(()));

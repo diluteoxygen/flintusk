@@ -6,3 +6,6 @@ license.workspace = true
 
 [dependencies]
 flintusk-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
