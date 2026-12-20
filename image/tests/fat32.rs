@@ -376,3 +376,124 @@ fn data_writer_copies_iso_file() {
         assert_eq!(file.metadata().unwrap().len(), 2 * SECTOR + capacity);
     }
 }
+
+#[test]
+fn allocates_contiguous_clusters() {
+    use flintusk_image::{allocate_fat32, format_fat32};
+
+    let offset = SECTOR;
+    let capacity = MIN_SECTORS * SECTOR;
+    let mut file = fixture(offset + capacity + SECTOR);
+    let layout = format_fat32(&mut file, offset, capacity).unwrap();
+    let data = offset + u64::from(layout.first_data_sector) * SECTOR;
+    let fat_size = layout.sectors_per_fat as usize * 512;
+    let fat_start = offset + 32 * SECTOR;
+    let mut expected = read_at(&mut file, 0, data as usize);
+
+    let mut next = 3u32;
+    for (size, count) in [
+        (0, 0),
+        (1, 1),
+        (513, 2),
+        (512, 1),
+        (0, 0),
+        (
+            u64::from(layout.cluster_count - 5) * SECTOR,
+            layout.cluster_count - 5,
+        ),
+    ] {
+        let result = allocate_fat32(&file, offset, capacity, size).unwrap();
+        if count == 0 {
+            assert!(result.is_none());
+        } else {
+            let allocation = result.unwrap();
+            assert_eq!(allocation.first_cluster, next);
+            assert_eq!(allocation.cluster_count, count);
+            assert_eq!(allocation.data_offset, data + u64::from(next - 2) * SECTOR);
+            assert_eq!(allocation.capacity, u64::from(count) * SECTOR);
+            let end = next + count;
+            for cluster in next..end {
+                let link = if cluster + 1 == end {
+                    0x0fff_ffff
+                } else {
+                    cluster + 1
+                };
+                for fat in [fat_start as usize, fat_start as usize + fat_size] {
+                    let entry = fat + cluster as usize * 4;
+                    expected[entry..entry + 4].copy_from_slice(&link.to_le_bytes());
+                }
+            }
+            next = end;
+            let free = layout.cluster_count + 2 - next;
+            let hint = if free == 0 { u32::MAX } else { next };
+            for sector in [1, 7] {
+                let info = (offset + sector * SECTOR) as usize;
+                expected[info + 488..info + 492].copy_from_slice(&free.to_le_bytes());
+                expected[info + 492..info + 496].copy_from_slice(&hint.to_le_bytes());
+            }
+        }
+        assert_eq!(read_at(&mut file, 0, data as usize), expected);
+        assert_eq!(read_at(&mut file, data, 512), vec![0; 512]);
+        assert!(
+            read_at(
+                &mut file,
+                data + SECTOR,
+                (offset + capacity + SECTOR - data - SECTOR) as usize
+            )
+            .iter()
+            .all(|&byte| byte == 0xa5)
+        );
+        assert_eq!(file.metadata().unwrap().len(), offset + capacity + SECTOR);
+    }
+    assert_eq!(next, layout.cluster_count + 2);
+    assert!(allocate_fat32(&file, offset, capacity, 1).is_err());
+    assert!(
+        allocate_fat32(&file, offset, capacity, 0)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(read_at(&mut file, 0, data as usize), expected);
+}
+
+#[test]
+fn rejected_allocations_preserve_image() {
+    use flintusk_image::{allocate_fat32, format_fat32};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let offset = SECTOR;
+    let capacity = MIN_SECTORS * SECTOR;
+    let size = offset + capacity + SECTOR;
+    let mut file = fixture(size);
+    let layout = format_fat32(&mut file, offset, capacity).unwrap();
+    let original = read_at(&mut file, 0, size as usize);
+    for (start, length, request) in [
+        (offset, capacity, u64::from(layout.cluster_count) * SECTOR),
+        (offset, capacity, u64::MAX),
+        (offset + 1, capacity, 1),
+        (offset, capacity + 2 * SECTOR, 1),
+        (offset, capacity - SECTOR, 1),
+        (u64::MAX - SECTOR + 1, capacity, 1),
+    ] {
+        assert!(allocate_fat32(&file, start, length, request).is_err());
+        assert!(read_at(&mut file, 0, size as usize) == original);
+    }
+
+    // A nonzero entry in either FAT must prevent allocation of that cluster.
+    for fat in [32, 32 + u64::from(layout.sectors_per_fat)] {
+        let entry = offset + fat * SECTOR + 4 * 4;
+        file.seek(SeekFrom::Start(entry)).unwrap();
+        file.write_all(&0x0fff_ffffu32.to_le_bytes()).unwrap();
+        let corrupted = read_at(&mut file, 0, size as usize);
+        assert!(allocate_fat32(&file, offset, capacity, 2 * SECTOR).is_err());
+        assert!(read_at(&mut file, 0, size as usize) == corrupted);
+        file.seek(SeekFrom::Start(entry)).unwrap();
+        file.write_all(&[0; 4]).unwrap();
+    }
+    // A disagreement between the FSInfo copies cannot be used as an allocation hint.
+    file.seek(SeekFrom::Start(offset + 7 * SECTOR + 492))
+        .unwrap();
+    file.write_all(&4u32.to_le_bytes()).unwrap();
+    let corrupted = read_at(&mut file, 0, size as usize);
+    assert!(allocate_fat32(&file, offset, capacity, 1).is_err());
+    assert!(read_at(&mut file, 0, size as usize) == corrupted);
+}

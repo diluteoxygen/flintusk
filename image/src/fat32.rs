@@ -11,6 +11,9 @@ const FAT_COUNT: u8 = 2;
 const ENTRIES_PER_SECTOR: u64 = SECTOR_SIZE / 4;
 const MIN_CLUSTERS: u64 = 65_525;
 const MAX_CLUSTERS: u64 = 0x0fff_ffee;
+const INITIAL_FAT_ENTRIES: [u8; 12] = [
+    0xf8, 0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0x0f,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fat32Layout {
@@ -79,14 +82,7 @@ fn too_small() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "partition too small for FAT32")
 }
 
-/// Format a sector-aligned partition within an existing regular file.
-/// Offsets and capacity are in bytes. Only filesystem metadata and the root
-/// cluster are initialized. Invalid geometry is rejected before any writes.
-/// The caller must ensure exclusive access to the file contents and length and
-/// prevent changes to handle access flags throughout formatting. Positional writes
-/// tolerate concurrent cursor movement through cloned handles, but on Windows may
-/// also change the shared cursor.
-pub fn format_fat32(file: &mut File, offset: u64, capacity: u64) -> io::Result<Fat32Layout> {
+fn checked_partition(file: &File, offset: u64, capacity: u64) -> io::Result<(Fat32Layout, u32)> {
     let layout = fat32_layout(capacity)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
@@ -115,17 +111,24 @@ pub fn format_fat32(file: &mut File, offset: u64, capacity: u64) -> io::Result<F
     if is_append_mode(file)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "cannot format with an append-mode file handle",
+            "cannot modify FAT32 with an append-mode file handle",
         ));
     }
 
+    Ok((layout, hidden_sectors))
+}
+
+/// Format a sector-aligned partition within an existing regular file.
+/// Offsets and capacity are in bytes. Only filesystem metadata and the root
+/// cluster are initialized. Invalid geometry is rejected before any writes.
+/// The caller must ensure exclusive access to the file contents and length and
+/// prevent changes to handle access flags throughout formatting. Positional writes
+/// tolerate concurrent cursor movement through cloned handles, but on Windows may
+/// also change the shared cursor.
+pub fn format_fat32(file: &mut File, offset: u64, capacity: u64) -> io::Result<Fat32Layout> {
+    let (layout, hidden_sectors) = checked_partition(file, offset, capacity)?;
     let boot = boot_sector(layout, hidden_sectors);
-    let mut info = [0; 512];
-    info[..4].copy_from_slice(&0x4161_5252u32.to_le_bytes());
-    info[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes());
-    info[488..492].copy_from_slice(&(layout.cluster_count - 1).to_le_bytes());
-    info[492..496].copy_from_slice(&3u32.to_le_bytes());
-    info[508..].copy_from_slice(&0xaa55_0000u32.to_le_bytes());
+    let info = fsinfo_sector(layout.cluster_count - 1, 3);
 
     let mut reserved = [0; RESERVED_SECTORS as usize * 512];
     for start in [0, 6 * 512] {
@@ -136,9 +139,7 @@ pub fn format_fat32(file: &mut File, offset: u64, capacity: u64) -> io::Result<F
     write_all_at(file, &reserved, &mut position)?;
 
     let mut first_fat_sector = [0; 512];
-    first_fat_sector[..4].copy_from_slice(&0x0fff_fff8u32.to_le_bytes());
-    first_fat_sector[4..8].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
-    first_fat_sector[8..12].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+    first_fat_sector[..12].copy_from_slice(&INITIAL_FAT_ENTRIES);
     let zeros = [0; 32 * 1024];
     for _ in 0..layout.fat_count {
         write_all_at(file, &first_fat_sector, &mut position)?;
@@ -155,6 +156,157 @@ pub fn format_fat32(file: &mut File, offset: u64, capacity: u64) -> io::Result<F
         &mut position,
     )?;
     Ok(layout)
+}
+
+/// A contiguous chain reserved for file data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fat32Allocation {
+    pub first_cluster: u32,
+    pub cluster_count: u32,
+    pub data_offset: u64,
+    pub capacity: u64,
+}
+
+/// Reserve enough contiguous clusters for size bytes in a partition initialized
+/// by format_fat32. Empty requests return None. Supports sequential allocations
+/// only; callers must exclusively control file contents, length and access flags.
+/// Offsets and capacities are in bytes. Positional I/O may move the shared
+/// cursor on Windows.
+/// Validation errors leave metadata unchanged. On a write error the filesystem
+/// may be partially updated and must be reformatted before further allocation.
+pub fn allocate_fat32(
+    file: &File,
+    offset: u64,
+    capacity: u64,
+    size: u64,
+) -> io::Result<Option<Fat32Allocation>> {
+    let (layout, hidden_sectors) = checked_partition(file, offset, capacity)?;
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected FAT32 allocation metadata",
+        )
+    };
+    let mut sector = [0; 512];
+    let boot = boot_sector(layout, hidden_sectors);
+    for relative in [0, 6] {
+        read_exact_at(file, &mut sector, offset + relative * SECTOR_SIZE)?;
+        if sector != boot {
+            return Err(invalid());
+        }
+    }
+
+    read_exact_at(file, &mut sector, offset + SECTOR_SIZE)?;
+    let free = u32::from_le_bytes(sector[488..492].try_into().unwrap());
+    let end = layout.cluster_count + 2;
+    if free > layout.cluster_count - 1 {
+        return Err(invalid());
+    }
+    let first = end - free;
+    let hint = if free == 0 { u32::MAX } else { first };
+    let info = fsinfo_sector(free, hint);
+    if sector != info {
+        return Err(invalid());
+    }
+    read_exact_at(file, &mut sector, offset + 7 * SECTOR_SIZE)?;
+    if sector != info {
+        return Err(invalid());
+    }
+
+    let cluster_bytes = u64::from(layout.sectors_per_cluster) * SECTOR_SIZE;
+    let count = size.div_ceil(cluster_bytes);
+    if count > u64::from(free) {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "insufficient FAT32 clusters",
+        ));
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    let count = count as u32;
+    let next = first + count;
+    let fat_start = offset + u64::from(layout.reserved_sectors) * SECTOR_SIZE;
+    let fat_bytes = u64::from(layout.sectors_per_fat) * SECTOR_SIZE;
+    let fats = [fat_start, fat_start + fat_bytes];
+    let mut buffer = [0; 32 * 1024];
+    for fat in fats {
+        read_exact_at(file, &mut buffer[..12], fat)?;
+        if buffer[..12] != INITIAL_FAT_ENTRIES {
+            return Err(invalid());
+        }
+        let mut position = fat + u64::from(first) * 4;
+        let mut remaining = u64::from(count) * 4;
+        while remaining > 0 {
+            let bytes = remaining.min(buffer.len() as u64) as usize;
+            read_exact_at(file, &mut buffer[..bytes], position)?;
+            if buffer[..bytes].iter().any(|&byte| byte != 0) {
+                return Err(invalid());
+            }
+            position += bytes as u64;
+            remaining -= bytes as u64;
+        }
+    }
+
+    for fat in fats {
+        let mut position = fat + u64::from(first) * 4;
+        let mut cluster = first;
+        while cluster < next {
+            let entries = (next - cluster).min((buffer.len() / 4) as u32);
+            for entry in buffer[..entries as usize * 4].chunks_exact_mut(4) {
+                cluster += 1;
+                let link = if cluster == next {
+                    0x0fff_ffff
+                } else {
+                    cluster
+                };
+                entry.copy_from_slice(&link.to_le_bytes());
+            }
+            write_all_at(file, &buffer[..entries as usize * 4], &mut position)?;
+        }
+    }
+    let info = fsinfo_sector(free - count, if next == end { u32::MAX } else { next });
+    for relative in [1, 7] {
+        write_all_at(file, &info, &mut (offset + relative * SECTOR_SIZE))?;
+    }
+    Ok(Some(Fat32Allocation {
+        first_cluster: first,
+        cluster_count: count,
+        data_offset: offset
+            + u64::from(layout.first_data_sector) * SECTOR_SIZE
+            + u64::from(first - 2) * cluster_bytes,
+        capacity: u64::from(count) * cluster_bytes,
+    }))
+}
+
+fn fsinfo_sector(free: u32, next: u32) -> [u8; 512] {
+    let mut info = [0; 512];
+    info[..4].copy_from_slice(&0x4161_5252u32.to_le_bytes());
+    info[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes());
+    info[488..492].copy_from_slice(&free.to_le_bytes());
+    info[492..496].copy_from_slice(&next.to_le_bytes());
+    info[508..].copy_from_slice(&0xaa55_0000u32.to_le_bytes());
+
+    info
+}
+
+fn read_exact_at(file: &File, mut bytes: &mut [u8], mut position: u64) -> io::Result<()> {
+    while !bytes.is_empty() {
+        #[cfg(unix)]
+        let result = file.read_at(bytes, position);
+        #[cfg(windows)]
+        let result = file.seek_read(bytes, position);
+        match result {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => {
+                position += read as u64;
+                bytes = &mut bytes[read..];
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// Sequential writer for a caller-allocated contiguous FAT32 data region.

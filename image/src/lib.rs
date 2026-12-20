@@ -6,7 +6,9 @@ use std::path::Path;
 mod fat32;
 mod iso;
 mod partition;
-pub use fat32::{Fat32DataWriter, Fat32Layout, fat32_layout, format_fat32};
+pub use fat32::{
+    Fat32Allocation, Fat32DataWriter, Fat32Layout, allocate_fat32, fat32_layout, format_fat32,
+};
 pub use iso::{
     IsoEntry, IsoLayout, copy_iso_file, detect_iso, find_uefi_x64, read_iso_directory,
     read_iso_file, read_iso_root,
