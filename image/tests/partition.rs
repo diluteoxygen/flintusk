@@ -58,3 +58,119 @@ fn invalid_capacities() {
         );
     }
 }
+
+const DISK_GUID: [u8; 16] = *b"disk-guid-bytes!";
+const PARTITION_GUID: [u8; 16] = *b"part-guid-bytes!";
+const MIN_GPT_SECTORS: u64 = START + 34;
+
+fn read_at<const N: usize>(file: &mut std::fs::File, lba: u64) -> [u8; N] {
+    file.seek(std::io::SeekFrom::Start(lba * SECTOR)).unwrap();
+    let mut bytes = [0; N];
+    file.read_exact(&mut bytes).unwrap();
+    bytes
+}
+
+fn assert_gpt(sectors: u64) {
+    use flintusk_image::build_gpt;
+    use std::io::SeekFrom;
+
+    let layout = build_gpt(sectors * SECTOR, DISK_GUID, PARTITION_GUID).unwrap();
+    let mut file = tempfile::tempfile().unwrap();
+    file.set_len(sectors * SECTOR).unwrap();
+    file.write_all(&layout.protective_mbr).unwrap();
+    file.write_all(&layout.primary_header).unwrap();
+    file.write_all(&layout.partition_array).unwrap();
+    file.seek(SeekFrom::Start(layout.backup_array_lba * SECTOR))
+        .unwrap();
+    file.write_all(&layout.partition_array).unwrap();
+    file.write_all(&layout.backup_header).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), sectors * SECTOR);
+    assert_eq!(layout.backup_array_lba, sectors - 33);
+
+    let mbr = read_at::<512>(&mut file, 0);
+    assert_eq!(&mbr[..446], &[0; 446]);
+    assert_eq!(&mbr[446..454], &[0, 0, 2, 0, 0xee, 0xff, 0xff, 0xff]);
+    assert_eq!(&mbr[454..458], &1u32.to_le_bytes());
+    assert_eq!(&mbr[458..462], &((sectors - 1) as u32).to_le_bytes());
+    assert_eq!(&mbr[462..510], &[0; 48]);
+    assert_eq!(&mbr[510..], &[0x55, 0xaa]);
+
+    let primary_array = read_at::<16384>(&mut file, 2);
+    let backup_array = read_at::<16384>(&mut file, sectors - 33);
+    assert_eq!(primary_array, backup_array);
+    assert_eq!(
+        &primary_array[..16],
+        &[
+            0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0, 0xa0, 0xc9, 0x3e, 0xc9,
+            0x3b
+        ]
+    );
+    assert_eq!(&primary_array[16..32], &PARTITION_GUID);
+    assert_eq!(&primary_array[32..40], &START.to_le_bytes());
+    assert_eq!(&primary_array[40..48], &(sectors - 34).to_le_bytes());
+    assert!(primary_array[48..].iter().all(|&byte| byte == 0));
+
+    for (current, alternate, table, entries) in [
+        (1, sectors - 1, 2, &primary_array),
+        (sectors - 1, 1, sectors - 33, &backup_array),
+    ] {
+        let mut header = read_at::<512>(&mut file, current);
+        assert_eq!(&header[..8], b"EFI PART");
+        assert_eq!(&header[8..12], &0x0001_0000u32.to_le_bytes());
+        assert_eq!(&header[12..16], &92u32.to_le_bytes());
+        assert_eq!(&header[20..24], &[0; 4]);
+        assert_eq!(&header[24..32], &current.to_le_bytes());
+        assert_eq!(&header[32..40], &alternate.to_le_bytes());
+        assert_eq!(&header[40..48], &34u64.to_le_bytes());
+        assert_eq!(&header[48..56], &(sectors - 34).to_le_bytes());
+        assert_eq!(&header[56..72], &DISK_GUID);
+        assert_eq!(&header[72..80], &table.to_le_bytes());
+        assert_eq!(&header[80..84], &128u32.to_le_bytes());
+        assert_eq!(&header[84..88], &128u32.to_le_bytes());
+        assert_eq!(&header[88..92], &crc32fast::hash(entries).to_le_bytes());
+        assert!(header[92..].iter().all(|&byte| byte == 0));
+        let checksum = u32::from_le_bytes(header[16..20].try_into().unwrap());
+        header[16..20].fill(0);
+        assert_eq!(checksum, crc32fast::hash(&header[..92]));
+    }
+}
+
+#[test]
+fn gpt_efi_partition_and_mirrored_metadata() {
+    assert_gpt(128 * 1024 * 1024 / SECTOR);
+    assert_gpt(MIN_GPT_SECTORS);
+}
+
+#[test]
+fn gpt_invalid_capacities() {
+    use flintusk_image::build_gpt;
+    for capacity in [
+        0,
+        SECTOR,
+        (MIN_GPT_SECTORS - 1) * SECTOR,
+        MIN_GPT_SECTORS * SECTOR - 1,
+        MIN_GPT_SECTORS * SECTOR + 1,
+        u64::MAX,
+    ] {
+        assert_eq!(
+            build_gpt(capacity, DISK_GUID, PARTITION_GUID)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+}
+
+#[test]
+fn gpt_large_capacity_saturates_protective_mbr() {
+    use flintusk_image::build_gpt;
+    let sectors = u64::MAX / SECTOR;
+    let layout = build_gpt(sectors * SECTOR, DISK_GUID, PARTITION_GUID).unwrap();
+    assert_eq!(&layout.protective_mbr[458..462], &u32::MAX.to_le_bytes());
+    assert_eq!(&layout.backup_header[24..32], &(sectors - 1).to_le_bytes());
+    assert_eq!(layout.backup_array_lba, sectors - 33);
+    assert_eq!(
+        &layout.partition_array[40..48],
+        &(sectors - 34).to_le_bytes()
+    );
+}

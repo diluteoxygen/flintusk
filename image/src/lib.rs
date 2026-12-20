@@ -6,7 +6,7 @@ use std::path::Path;
 mod iso;
 mod partition;
 pub use iso::{IsoLayout, detect_iso};
-pub use partition::build_mbr;
+pub use partition::{GptLayout, build_gpt, build_mbr};
 
 #[derive(Debug, Clone, Copy)]
 pub struct RawImage {
