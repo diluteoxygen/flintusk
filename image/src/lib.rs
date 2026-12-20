@@ -3,6 +3,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
 use std::path::Path;
+mod iso;
+pub use iso::{IsoLayout, detect_iso};
 
 #[derive(Debug, Clone, Copy)]
 pub struct RawImage {
