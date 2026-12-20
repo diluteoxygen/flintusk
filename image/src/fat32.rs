@@ -1,5 +1,6 @@
+use crate::iso::{IsoEntry, copy_iso_file};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 #[cfg(windows)]
@@ -381,6 +382,21 @@ pub fn create_fat32_root_entry(
 
     let directory = &mut buffer[..cluster_bytes as usize];
     read_exact_at(file, directory, root)?;
+    let slot = root_entry_slot(directory, &name, first)?;
+    let mut entry = [0; 32];
+    entry[..11].copy_from_slice(&name);
+    entry[11] = 0x20;
+    entry[20..22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
+    entry[26..28].copy_from_slice(&(first as u16).to_le_bytes());
+    entry[28..32].copy_from_slice(&size.to_le_bytes());
+    // Preserve the end marker when consuming an unused slot with stale data after it.
+    if directory[slot] == 0 && directory.get(slot + 32).is_some_and(|&byte| byte != 0) {
+        write_all_at(file, &[0], &mut (root + slot as u64 + 32))?;
+    }
+    write_all_at(file, &entry, &mut (root + slot as u64))
+}
+
+fn root_entry_slot(directory: &[u8], name: &[u8; 11], first: u32) -> io::Result<usize> {
     let mut slot = None;
     for (index, entry) in directory.chunks_exact(32).enumerate() {
         match entry[0] {
@@ -393,7 +409,7 @@ pub fn create_fat32_root_entry(
             }
             _ if entry[11] == 0x0f => {}
             _ => {
-                if entry[..11].eq_ignore_ascii_case(&name) {
+                if entry[..11].eq_ignore_ascii_case(name) {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         "FAT32 name already exists",
@@ -402,25 +418,54 @@ pub fn create_fat32_root_entry(
                 let cluster = (u32::from(u16::from_le_bytes([entry[20], entry[21]])) << 16)
                     | u32::from(u16::from_le_bytes([entry[26], entry[27]]));
                 if first != 0 && cluster == first {
-                    return Err(invalid());
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "inconsistent FAT32 file allocation",
+                    ));
                 }
             }
         }
     }
-    let slot = slot.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::StorageFull, "FAT32 root directory is full")
-    })? * 32;
-    let mut entry = [0; 32];
-    entry[..11].copy_from_slice(&name);
-    entry[11] = 0x20;
-    entry[20..22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
-    entry[26..28].copy_from_slice(&(first as u16).to_le_bytes());
-    entry[28..32].copy_from_slice(&size.to_le_bytes());
-    // Preserve the end marker when consuming an unused slot with stale data after it.
-    if directory[slot] == 0 && directory.get(slot + 32).is_some_and(|&byte| byte != 0) {
-        write_all_at(file, &[0], &mut (root + slot as u64 + 32))?;
+    slot.map(|index| index * 32)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::StorageFull, "FAT32 root directory is full"))
+}
+
+/// Extract one contiguous ISO file into a formatted FAT32 root under the supplied
+/// uppercase short name. The source must remain stable and distinct from the
+/// destination, whose contents, length and access flags must be exclusively
+/// controlled. The directory entry is written only after copying succeeds.
+/// If copying fails after allocation, the clusters remain reserved; reformat
+/// before continuing after a copy or metadata write error.
+pub fn extract_iso_file_to_fat32<R: Read + Seek>(
+    source: &mut R,
+    entry: &IsoEntry,
+    file: &File,
+    offset: u64,
+    capacity: u64,
+    name: &str,
+) -> io::Result<()> {
+    let encoded_name = short_name(name)?;
+    if entry.is_dir || entry.size_bytes > u64::from(u32::MAX) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an ISO file within the FAT32 file size limit",
+        ));
     }
-    write_all_at(file, &entry, &mut (root + slot as u64))
+    let (layout, _) = checked_partition(file, offset, capacity)?;
+    let root = offset + u64::from(layout.first_data_sector) * SECTOR_SIZE;
+    let mut directory = [0; 32 * 1024];
+    let directory = &mut directory[..usize::from(layout.sectors_per_cluster) * 512];
+    read_exact_at(file, directory, root)?;
+    root_entry_slot(directory, &encoded_name, 0)?;
+
+    let allocation = allocate_fat32(file, offset, capacity, entry.size_bytes)?;
+    if let Some(chain) = allocation {
+        let mut writer = Fat32DataWriter::new(file, chain.data_offset, entry.size_bytes)?;
+        copy_iso_file(source, entry, &mut writer)?;
+    } else {
+        copy_iso_file(source, entry, &mut io::sink())?;
+    }
+    create_fat32_root_entry(file, offset, capacity, name, allocation, entry.size_bytes)
 }
 
 fn short_name(name: &str) -> io::Result<[u8; 11]> {

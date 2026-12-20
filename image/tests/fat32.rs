@@ -727,3 +727,141 @@ fn root_entry_reuses_deleted_slot_after_duplicate_scan() {
     assert!(read_at(&mut file, 0, size as usize) == expected);
     assert_eq!(file.metadata().unwrap().len(), size);
 }
+
+fn extraction_source(payload: &[u8]) -> (std::fs::File, flintusk_image::IsoEntry) {
+    use std::io::{Seek, SeekFrom, Write};
+    let (iso, start) = iso_fixture(payload);
+    let mut source = tempfile::tempfile().unwrap();
+    source.write_all(&iso).unwrap();
+    source.seek(SeekFrom::Start(123)).unwrap();
+    let entry = flintusk_image::IsoEntry {
+        name: "BOOTX64.EFI;1".into(),
+        offset_bytes: start,
+        size_bytes: payload.len() as u64,
+        is_dir: false,
+    };
+    (source, entry)
+}
+
+fn assert_extraction_bounds(file: &mut std::fs::File, capacity: u64) {
+    assert_eq!(read_at(file, 0, 512), vec![0xa5; 512]);
+    assert_eq!(read_at(file, SECTOR + capacity, 512), vec![0xa5; 512]);
+    assert_eq!(file.metadata().unwrap().len(), capacity + 2 * SECTOR);
+}
+
+#[test]
+fn extracts_iso_files_into_fat32_root() {
+    use flintusk_image::{extract_iso_file_to_fat32, format_fat32};
+    use std::io::Seek;
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let mut file = fixture(capacity + 2 * SECTOR);
+    let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let root = SECTOR + u64::from(layout.first_data_sector) * SECTOR;
+    let mut expected_directory = vec![0; 512];
+    let mut next = 3u32;
+    for (slot, (name, short, size)) in [
+        ("BOOTX64.EFI", b"BOOTX64 EFI", 512),
+        ("EMPTY", b"EMPTY      ", 0),
+        ("MULTI.BIN", b"MULTI   BIN", 2 * 64 * 1024 + 17),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let (mut source, entry) = extraction_source(&payload);
+        extract_iso_file_to_fat32(&mut source, &entry, &file, SECTOR, capacity, name).unwrap();
+        assert_eq!(source.stream_position().unwrap(), 123);
+        let count = (size as u32).div_ceil(512);
+        let first = if count == 0 { 0 } else { next };
+        let record = &mut expected_directory[slot * 32..(slot + 1) * 32];
+        record[..11].copy_from_slice(short);
+        record[11] = 0x20;
+        record[26..28].copy_from_slice(&(first as u16).to_le_bytes());
+        record[28..32].copy_from_slice(&(size as u32).to_le_bytes());
+        assert_eq!(read_at(&mut file, root, 512), expected_directory);
+        let data = root + u64::from(next - 2) * SECTOR;
+        assert_eq!(read_at(&mut file, data, size), payload);
+        assert_eq!(read_at(&mut file, data + size as u64, 512), vec![0xa5; 512]);
+        for fat in [32, 32 + u64::from(layout.sectors_per_fat)] {
+            for cluster in next..next + count {
+                let link = if cluster + 1 == next + count {
+                    0x0fff_ffff
+                } else {
+                    cluster + 1
+                };
+                assert_eq!(
+                    read_at(&mut file, SECTOR + fat * SECTOR + u64::from(cluster) * 4, 4),
+                    link.to_le_bytes()
+                );
+            }
+        }
+        next += count;
+        for sector in [1, 7] {
+            let info = read_at(&mut file, SECTOR + sector * SECTOR + 488, 8);
+            assert_eq!(&info[..4], &(layout.cluster_count + 2 - next).to_le_bytes());
+            assert_eq!(&info[4..], &next.to_le_bytes());
+        }
+        assert_extraction_bounds(&mut file, capacity);
+    }
+}
+
+#[test]
+fn extraction_rejects_duplicate_and_insufficient_space_without_writes() {
+    use flintusk_image::{allocate_fat32, extract_iso_file_to_fat32, format_fat32};
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let mut file = fixture(capacity + 2 * SECTOR);
+    let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let (mut source, entry) = extraction_source(b"payload");
+    extract_iso_file_to_fat32(&mut source, &entry, &file, SECTOR, capacity, "FILE").unwrap();
+    let original = read_at(&mut file, 0, (capacity + 2 * SECTOR) as usize);
+    assert_eq!(
+        extract_iso_file_to_fat32(&mut source, &entry, &file, SECTOR, capacity, "FILE")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert!(read_at(&mut file, 0, original.len()) == original);
+    allocate_fat32(
+        &file,
+        SECTOR,
+        capacity,
+        u64::from(layout.cluster_count - 2) * SECTOR,
+    )
+    .unwrap();
+    let original = read_at(&mut file, 0, original.len());
+    assert_eq!(
+        extract_iso_file_to_fat32(&mut source, &entry, &file, SECTOR, capacity, "OTHER")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StorageFull
+    );
+    assert!(read_at(&mut file, 0, original.len()) == original);
+    assert_extraction_bounds(&mut file, capacity);
+}
+
+#[test]
+fn extraction_does_not_publish_truncated_iso_file() {
+    use flintusk_image::{extract_iso_file_to_fat32, format_fat32};
+    use std::io::Seek;
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let mut file = fixture(capacity + 2 * SECTOR);
+    let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let root = SECTOR + u64::from(layout.first_data_sector) * SECTOR;
+    let (mut source, entry) = extraction_source(&vec![0x42; 65_537]);
+    source
+        .set_len(entry.offset_bytes + entry.size_bytes - 1)
+        .unwrap();
+    assert!(
+        extract_iso_file_to_fat32(&mut source, &entry, &file, SECTOR, capacity, "BROKEN").is_err()
+    );
+    assert_eq!(source.stream_position().unwrap(), 123);
+    assert_eq!(read_at(&mut file, root, 512), vec![0; 512]);
+    assert_eq!(
+        read_at(&mut file, root + SECTOR, 65_537),
+        vec![0xa5; 65_537]
+    );
+    assert_extraction_bounds(&mut file, capacity);
+}
