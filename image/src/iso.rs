@@ -3,6 +3,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 const SECTOR: u64 = 2048;
 const DESCRIPTORS: u64 = 16 * SECTOR;
+const MAX_ROOT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ROOT_ENTRIES: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsoLayout {
@@ -114,6 +116,8 @@ pub struct IsoEntry {
 /// version suffixes) and excluding the current and parent directory records.
 /// Supports single-volume images with 2048-byte logical blocks and contiguous,
 /// single-extent entries. Names come from the primary descriptor (ISO9660).
+/// Limits the root directory to 16 MiB and 100,000 non-dot entries.
+/// Rejects literal dot names and identifiers containing path separators.
 /// Restores the original stream position on success or error.
 pub fn read_iso_root<R: Read + Seek>(source: &mut R) -> io::Result<Vec<IsoEntry>> {
     let position = source.stream_position()?;
@@ -166,6 +170,12 @@ fn parse_record(record: &[u8], volume_size: u64) -> io::Result<IsoEntry> {
             if !identifier.iter().all(|byte| matches!(byte, 0x20..=0x7e)) {
                 return Err(invalid("invalid ISO identifier"));
             }
+            if matches!(identifier, b"." | b"..")
+                || identifier.contains(&b'/')
+                || identifier.contains(&b'\\')
+            {
+                return Err(invalid("unsafe ISO identifier"));
+            }
             String::from_utf8(identifier.to_vec()).unwrap()
         }
     };
@@ -198,6 +208,9 @@ fn parse_root<R: Read + Seek>(source: &mut R) -> io::Result<Vec<IsoEntry>> {
     if !root.is_dir || root.size_bytes == 0 {
         return Err(invalid("invalid ISO root directory"));
     }
+    if root.size_bytes > MAX_ROOT_BYTES {
+        return Err(invalid("ISO root directory exceeds byte limit"));
+    }
     source.seek(SeekFrom::Start(root.offset_bytes))?;
     let mut entries = Vec::new();
     let mut remaining = root.size_bytes;
@@ -218,6 +231,9 @@ fn parse_root<R: Read + Seek>(source: &mut R) -> io::Result<Vec<IsoEntry>> {
                 .ok_or_else(|| invalid("truncated ISO directory record"))?;
             let entry = parse_record(record, volume_size)?;
             if !matches!(&record[33..33 + usize::from(record[32])], [0] | [1]) {
+                if entries.len() == MAX_ROOT_ENTRIES {
+                    return Err(invalid("ISO root directory exceeds entry limit"));
+                }
                 entries.push(entry);
             }
             records = &records[record.len()..];

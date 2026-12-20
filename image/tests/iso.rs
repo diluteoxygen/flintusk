@@ -348,3 +348,92 @@ fn empty_root_directory() {
             .is_empty()
     );
 }
+
+const MAX_ROOT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ROOT_ENTRIES: usize = 100_000;
+
+fn sized_root(size: usize) -> Vec<u8> {
+    let mut bytes = root_fixture();
+    bytes.resize(18 * SECTOR + size.div_ceil(SECTOR) * SECTOR, 0);
+    bytes[18 * SECTOR..].fill(0);
+    let sectors = (bytes.len() / SECTOR) as u32;
+    let pvd = &mut bytes[16 * SECTOR..17 * SECTOR];
+    both32(&mut pvd[80..88], sectors);
+    pvd[156..190].copy_from_slice(&record(&[0], 18, size as u32, 2));
+    for (index, name) in [[0], [1]].iter().enumerate() {
+        let offset = 18 * SECTOR + index * 34;
+        bytes[offset..offset + 34].copy_from_slice(&record(name, 18, size as u32, 2));
+    }
+    bytes
+}
+
+fn root_result(bytes: &[u8]) -> std::io::Result<Vec<flintusk_image::IsoEntry>> {
+    let mut source = file(bytes);
+    source.seek(SeekFrom::Start(123)).unwrap();
+    let result = flintusk_image::read_iso_root(&mut source);
+    assert_eq!(source.stream_position().unwrap(), 123);
+    result
+}
+
+#[test]
+fn root_byte_limit() {
+    assert!(root_result(&sized_root(MAX_ROOT_BYTES)).unwrap().is_empty());
+    assert_eq!(
+        root_result(&sized_root(MAX_ROOT_BYTES + 1))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+}
+
+fn populated_root(count: usize) -> Vec<u8> {
+    let size = (count + 2).div_ceil(SECTOR / 40) * SECTOR;
+    let mut bytes = sized_root(size);
+    let mut offset = 18 * SECTOR + 68;
+    for index in 0..count {
+        let name = format!("{index:06}");
+        let entry = record(name.as_bytes(), 18, 0, 0);
+        let sector_remaining = SECTOR - offset % SECTOR;
+        if sector_remaining < entry.len() {
+            offset += sector_remaining;
+        }
+        bytes[offset..offset + entry.len()].copy_from_slice(&entry);
+        offset += entry.len();
+    }
+    bytes
+}
+
+#[test]
+fn root_entry_limit() {
+    let entries = root_result(&populated_root(MAX_ROOT_ENTRIES)).unwrap();
+    assert_eq!(entries.len(), MAX_ROOT_ENTRIES);
+    assert_eq!(entries.last().unwrap().name, "099999");
+    assert_eq!(
+        root_result(&populated_root(MAX_ROOT_ENTRIES + 1))
+            .map(|entries| entries.len())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn unsafe_root_identifiers() {
+    let names: &[&[u8]] = &[b".", b"..", b"/", b"\\", b"A/B", b"A\\B"];
+    let results: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let mut bytes = sized_root(SECTOR);
+            let entry = record(name, 18, 0, 0);
+            let offset = 18 * SECTOR + 68;
+            bytes[offset..offset + entry.len()].copy_from_slice(&entry);
+            root_result(&bytes)
+                .map(|entries| entries.len())
+                .map_err(|err| err.kind())
+        })
+        .collect();
+    assert_eq!(
+        results,
+        vec![Err(std::io::ErrorKind::InvalidData); names.len()]
+    );
+}
