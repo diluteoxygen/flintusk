@@ -142,23 +142,23 @@ pub fn read_iso_directory<R: Read + Seek>(
 
 /// Find EFI/BOOT/BOOTX64.EFI (optionally suffixed with ;1) in the primary ISO volume.
 /// Returns None if a path component is missing, or InvalidData for malformed
-/// records or unexpected entry types. Uses bounded directory reads and restores
-/// the original stream position on success or error.
+/// records, ambiguous path components, or unexpected entry types. Uses bounded
+/// directory reads and restores the original stream position on success or error.
 pub fn find_uefi_x64<R: Read + Seek>(source: &mut R) -> io::Result<Option<IsoEntry>> {
     let position = source.stream_position()?;
     let result = (|| {
         let (volume_size, mut directory) = parse_volume(source)?;
         for name in ["EFI", "BOOT"] {
             let entries = parse_directory(source, &directory, volume_size)?;
-            let Some(entry) = entries.into_iter().find(|entry| entry.name == name) else {
+            let Some(entry) = unique_entry(entries, |entry| entry.name == name)? else {
                 return Ok(None);
             };
             directory = entry;
         }
         let entries = parse_directory(source, &directory, volume_size)?;
-        let entry = entries
-            .into_iter()
-            .find(|entry| matches!(entry.name.as_str(), "BOOTX64.EFI" | "BOOTX64.EFI;1"));
+        let entry = unique_entry(entries, |entry| {
+            matches!(entry.name.as_str(), "BOOTX64.EFI" | "BOOTX64.EFI;1")
+        })?;
         if entry.as_ref().is_some_and(|entry| entry.is_dir) {
             return Err(invalid("expected an ISO file"));
         }
@@ -166,6 +166,18 @@ pub fn find_uefi_x64<R: Read + Seek>(source: &mut R) -> io::Result<Option<IsoEnt
     })();
     source.seek(SeekFrom::Start(position))?;
     result
+}
+
+fn unique_entry(
+    entries: Vec<IsoEntry>,
+    matches: impl Fn(&IsoEntry) -> bool,
+) -> io::Result<Option<IsoEntry>> {
+    let mut matching = entries.into_iter().filter(matches);
+    let entry = matching.next();
+    if matching.next().is_some() {
+        return Err(invalid("ambiguous UEFI path component"));
+    }
+    Ok(entry)
 }
 
 /// Read up to `buffer.len()` bytes from a file entry in the same primary ISO volume.

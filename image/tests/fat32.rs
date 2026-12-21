@@ -1975,6 +1975,45 @@ fn rejects_missing_or_malformed_uefi_x64_paths_without_writes() {
 }
 
 #[test]
+fn rejects_ambiguous_uefi_x64_paths_without_writes() {
+    use flintusk_image::{extract_uefi_x64_to_fat32, format_fat32};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let mut file = fixture(capacity + 2 * SECTOR);
+    format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let original = read_at(&mut file, 0, (capacity + 2 * SECTOR) as usize);
+    for (block, name) in [
+        (18, b"EFI".as_slice()),
+        (19, b"BOOT".as_slice()),
+        (20, b"BOOTX64.EFI".as_slice()),
+        (20, b"BOOTX64.EFI;1".as_slice()),
+    ] {
+        let mut iso = uefi_iso_fixture(b"loader");
+        let start = block * 2048;
+        let offset = start + usize::from(iso[start]);
+        let length = 33 + name.len() + usize::from(name.len().is_multiple_of(2));
+        iso.copy_within(start..start + 33, offset);
+        iso[offset] = length as u8;
+        iso[offset + 32] = name.len() as u8;
+        iso[offset + 33..offset + 33 + name.len()].copy_from_slice(name);
+        let mut source = tempfile::tempfile().unwrap();
+        source.write_all(&iso).unwrap();
+        source.seek(SeekFrom::Start(123)).unwrap();
+        assert_eq!(
+            extract_uefi_x64_to_fat32(&mut source, &file, SECTOR, capacity)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData,
+            "ambiguous path at block {block}"
+        );
+        assert_eq!(source.stream_position().unwrap(), 123);
+        assert!(read_at(&mut file, 0, original.len()) == original);
+        assert_extraction_bounds(&mut file, capacity);
+    }
+}
+
+#[test]
 fn rejects_empty_uefi_x64_loader_without_writes() {
     use flintusk_image::{extract_uefi_x64_to_fat32, find_uefi_x64, format_fat32};
     use std::io::{Seek, SeekFrom, Write};

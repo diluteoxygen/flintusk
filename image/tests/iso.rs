@@ -738,6 +738,28 @@ fn missing_uefi_path_components() {
 }
 
 #[test]
+fn rejects_ambiguous_uefi_paths() {
+    for (block, entry) in [
+        (18, record(b"EFI", 22, 2048, 2)),
+        (20, record(b"BOOT", 22, 2048, 2)),
+        (21, record(b"BOOTX64.EFI", 22, 12, 0)),
+        (21, record(b"BOOTX64.EFI;1", 22, 12, 0)),
+    ] {
+        let mut bytes = nested_fixture();
+        let mut offset = block * SECTOR;
+        while bytes[offset] != 0 {
+            offset += usize::from(bytes[offset]);
+        }
+        bytes[offset..offset + entry.len()].copy_from_slice(&entry);
+        assert_eq!(
+            uefi_result(&bytes).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData,
+            "ambiguous path at block {block}"
+        );
+    }
+}
+
+#[test]
 fn invalid_uefi_path_entry_types() {
     for (block, flags) in [(18, 0), (20, 0), (21, 2)] {
         let mut bytes = nested_fixture();
