@@ -156,6 +156,15 @@ pub fn find_windows_boot_wim<R: Read + Seek>(source: &mut R) -> io::Result<Optio
     find_iso_path(source, &["SOURCES"], "BOOT.WIM")
 }
 
+/// Find SOURCES/INSTALL.WIM (optionally suffixed with ;1) in the primary ISO volume.
+/// Matches identifiers case-sensitively and includes empty files. Returns None
+/// for missing path components, or InvalidData for malformed or ambiguous records,
+/// unsupported multi-extent files, or unexpected entry types. Restores the original
+/// stream position on success or error.
+pub fn find_windows_install_wim<R: Read + Seek>(source: &mut R) -> io::Result<Option<IsoEntry>> {
+    find_iso_path(source, &["SOURCES"], "INSTALL.WIM")
+}
+
 fn find_iso_path<R: Read + Seek>(
     source: &mut R,
     directories: &[&str],

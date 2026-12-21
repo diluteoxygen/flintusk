@@ -1046,3 +1046,120 @@ fn windows_boot_wim_rejects_ambiguous_paths() {
         );
     }
 }
+
+fn install_result(bytes: &[u8]) -> Result<Option<flintusk_image::IsoEntry>, std::io::ErrorKind> {
+    let mut source = file(bytes);
+    let position = bytes.len() as u64 + 123;
+    source.seek(SeekFrom::Start(position)).unwrap();
+    let result = flintusk_image::find_windows_install_wim(&mut source);
+    assert_eq!(source.stream_position().unwrap(), position);
+    result.map_err(|err| err.kind())
+}
+
+#[test]
+fn windows_install_wim_exact_extent() {
+    use flintusk_image::IsoEntry;
+    let sources = record(b"SOURCES", 20, 2048, 2);
+    for (name, size) in [
+        ("INSTALL.WIM;1", 4095),
+        ("INSTALL.WIM", 4096),
+        ("INSTALL.WIM;1", 0),
+    ] {
+        let bytes = windows_fixture(
+            std::slice::from_ref(&sources),
+            &[
+                record(b"BOOT.WIM;1", 21, 2048, 0),
+                record(name.as_bytes(), 22, size, 0),
+            ],
+        );
+        assert_eq!(
+            install_result(&bytes),
+            Ok(Some(IsoEntry {
+                name: name.into(),
+                offset_bytes: 22 * 2048,
+                size_bytes: u64::from(size),
+                is_dir: false,
+            }))
+        );
+    }
+}
+
+#[test]
+fn windows_install_wim_missing_path() {
+    let sources = record(b"SOURCES", 20, 2048, 2);
+    let install = record(b"INSTALL.WIM;1", 22, 4095, 0);
+    assert_eq!(install_result(&root_fixture()), Ok(None));
+    assert_eq!(
+        install_result(&windows_fixture(&[], std::slice::from_ref(&install))),
+        Ok(None)
+    );
+    for name in [b"sources".as_slice(), b"Sources"] {
+        let bytes = windows_fixture(&[record(name, 20, 2048, 2)], std::slice::from_ref(&install));
+        assert_eq!(install_result(&bytes), Ok(None));
+    }
+    for name in [
+        b"BOOT.WIM;1".as_slice(),
+        b"INSTALL.WIM;2",
+        b"INSTALL.WIM.BAK",
+        b"install.wim;1",
+        b"Install.WIM;1",
+    ] {
+        let bytes = windows_fixture(std::slice::from_ref(&sources), &[record(name, 22, 4095, 0)]);
+        assert_eq!(install_result(&bytes), Ok(None));
+    }
+    assert_eq!(install_result(&windows_fixture(&[sources], &[])), Ok(None));
+}
+
+#[test]
+fn windows_install_wim_rejects_malformed_extents_and_types() {
+    use std::io::ErrorKind::InvalidData;
+    let sources = record(b"SOURCES", 20, 2048, 2);
+    let install = record(b"INSTALL.WIM;1", 22, 4095, 0);
+    for entry in [
+        record(b"SOURCES", 24, 2048, 2),
+        record(b"SOURCES", 20, 0, 2),
+        record(b"SOURCES", 20, 2048, 0),
+    ] {
+        assert_eq!(
+            install_result(&windows_fixture(&[entry], std::slice::from_ref(&install))),
+            Err(InvalidData)
+        );
+    }
+    for entry in [
+        record(b"INSTALL.WIM;1", 24, 1, 0),
+        record(b"INSTALL.WIM;1", 22, 4097, 0),
+        record(b"INSTALL.WIM;1", 22, 2048, 2),
+        record(b"INSTALL.WIM;1", 22, 4095, 128),
+    ] {
+        assert_eq!(
+            install_result(&windows_fixture(std::slice::from_ref(&sources), &[entry])),
+            Err(InvalidData)
+        );
+    }
+    let bytes = windows_fixture(&[sources], &[install]);
+    assert_eq!(install_result(&bytes[..bytes.len() - 1]), Err(InvalidData));
+    assert_eq!(install_result(&[]), Err(InvalidData));
+}
+
+#[test]
+fn windows_install_wim_rejects_ambiguous_paths() {
+    use std::io::ErrorKind::InvalidData;
+    let sources = record(b"SOURCES", 20, 2048, 2);
+    let install = record(b"INSTALL.WIM;1", 22, 4095, 0);
+    assert_eq!(
+        install_result(&windows_fixture(
+            &[sources.clone(), sources.clone()],
+            std::slice::from_ref(&install)
+        )),
+        Err(InvalidData)
+    );
+    for name in [b"INSTALL.WIM;1".as_slice(), b"INSTALL.WIM"] {
+        assert_eq!(
+            install_result(&windows_fixture(
+                std::slice::from_ref(&sources),
+                &[install.clone(), record(name, 22, 4095, 0)]
+            )),
+            Err(InvalidData)
+        );
+    }
+}

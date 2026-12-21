@@ -14,7 +14,7 @@ pub use fat32::{
 };
 pub use iso::{
     IsoEntry, IsoLayout, copy_iso_file, detect_iso, find_uefi_x64, find_windows_boot_wim,
-    read_iso_directory, read_iso_file, read_iso_root,
+    find_windows_install_wim, read_iso_directory, read_iso_file, read_iso_root,
 };
 pub use partition::{GptLayout, build_gpt, build_mbr};
 
