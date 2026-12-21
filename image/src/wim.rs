@@ -866,6 +866,56 @@ mod tests {
     }
 
     #[test]
+    fn split_layout_omits_optional_integrity_table() {
+        let mut absent = lookup_fixture();
+        absent[96..148].fill(0);
+        let mut intact = absent.clone();
+        let table_offset = intact.len();
+        resource(&mut intact, 124, 0, 32, table_offset as u64, 32);
+        intact.extend_from_slice(&32u32.to_le_bytes());
+        intact.extend_from_slice(&1u32.to_le_bytes());
+        intact.extend_from_slice(&10_485_760u32.to_le_bytes());
+        // SHA-1 of the fixture bytes from the header end through the lookup table.
+        intact.extend_from_slice(&[
+            0x16, 0x07, 0xaf, 0xdf, 0xfe, 0x0a, 0xdc, 0xee, 0xb6, 0xe5, 0xad, 0x7b, 0x98, 0xea,
+            0xb2, 0xdd, 0x4f, 0x6d, 0xcb, 0x8e,
+        ]);
+        let mut corrupt = intact.clone();
+        corrupt[table_offset + 12] ^= 1;
+
+        for (limit, sizes) in [(336, vec![336]), (335, vec![278, 274])] {
+            let mut file = fixture(&absent, absent.len() as u64);
+            let expected = plan_wim_split(&mut file, limit).unwrap();
+            assert_eq!(
+                expected
+                    .iter()
+                    .map(|part| part.size_bytes)
+                    .collect::<Vec<_>>(),
+                sizes
+            );
+            for part in &expected {
+                assert_eq!(part.integrity, EMPTY_RESOURCE);
+                assert_eq!(part.xml.offset + part.xml.stored_size, part.size_bytes);
+            }
+
+            for bytes in [&absent, &intact, &corrupt] {
+                let mut file = fixture(bytes, bytes.len() as u64);
+                assert_eq!(plan_wim_split(&mut file, limit).unwrap(), expected);
+                assert_eq!(file.stream_position().unwrap(), 17);
+                assert_eq!(
+                    plan_wim_split(&mut file, 277).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(file.stream_position().unwrap(), 17);
+                file.rewind().unwrap();
+                let mut actual = Vec::new();
+                file.read_to_end(&mut actual).unwrap();
+                assert_eq!(&actual, bytes);
+            }
+        }
+    }
+
+    #[test]
     fn split_layout_absent_metadata_and_empty_part() {
         let mut file = split_fixture(&[]);
         let parts = plan_wim_split(&mut file, 208).unwrap();
