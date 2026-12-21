@@ -280,7 +280,7 @@ impl WimSplitPart {
     }
 
     /// Visit the original header's stored XML bytes in chunks of at most 64 KiB.
-    /// Check the source range and the relocated descriptor before visiting.
+    /// Check the source range and the relocated XML layout before visiting.
     /// Absent XML yields no visits. A read or visitor error stops traversal,
     /// possibly after earlier visits. Restores the stream position on success or error.
     pub fn visit_xml_bytes<R: Read + Seek>(
@@ -305,9 +305,29 @@ impl WimSplitPart {
             if relocated == EMPTY_RESOURCE {
                 return Ok(());
             }
-            validate_resource_range(self.xml.offset, self.xml.stored_size, self.size_bytes)?;
-            if self.xml.offset < HEADER_SIZE as u64 {
-                return Err(invalid("WIM XML outside part data area"));
+            let resources = self.resources_in_destination_order()?;
+            let lookup_size = (resources.len() as u64)
+                .checked_mul(LOOKUP_RECORD_SIZE as u64)
+                .ok_or_else(|| invalid("WIM lookup table size overflows"))?;
+            if self.lookup_table.stored_size != lookup_size
+                || (lookup_size == 0 && self.lookup_table != EMPTY_RESOURCE)
+            {
+                return Err(invalid("inconsistent WIM lookup table size"));
+            }
+            let xml_start = integrity_coverage(self.lookup_table)?.end;
+            let xml_end = self
+                .xml
+                .offset
+                .checked_add(self.xml.stored_size)
+                .ok_or_else(|| invalid("WIM XML range overflows"))?;
+            let expected_end = if self.integrity == EMPTY_RESOURCE {
+                self.size_bytes
+            } else {
+                self.integrity.offset
+            };
+            if self.xml.offset != xml_start || xml_end != expected_end || xml_end > self.size_bytes
+            {
+                return Err(invalid("invalid WIM XML placement"));
             }
             source.seek(SeekFrom::Start(xml.offset))?;
             let mut buffer = [0; 64 * 1024];
@@ -1175,21 +1195,50 @@ mod tests {
 
     #[test]
     fn split_xml_bytes_absent() {
-        for mut file in [split_fixture(&[]), xml_fixture(&[])] {
-            let parts = plan_wim_split(&mut file, 1024).unwrap();
-            assert_eq!(parts[0].xml, EMPTY_RESOURCE);
-            parts[0]
-                .visit_xml_bytes(&mut file, |_| panic!("unexpected XML"))
-                .unwrap();
-            assert_eq!(file.stream_position().unwrap(), 17);
-            let mut part = parts[0].clone();
-            part.xml.offset = 208;
-            assert_eq!(
-                part.visit_xml_bytes(&mut file, |_| panic!("unexpected XML"))
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::InvalidData
-            );
+        for integrity in [false, true] {
+            for mut file in [split_fixture(&[]), xml_fixture(&[])] {
+                let parts = plan_wim_split_with_budget(&mut file, 1024, integrity).unwrap();
+                assert_eq!(parts[0].xml, EMPTY_RESOURCE);
+                parts[0]
+                    .visit_xml_bytes(&mut file, |_| panic!("unexpected XML"))
+                    .unwrap();
+                assert_eq!(file.stream_position().unwrap(), 17);
+                let mut part = parts[0].clone();
+                part.xml.offset = 208;
+                assert_eq!(
+                    part.visit_xml_bytes(&mut file, |_| panic!("unexpected XML"))
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(file.stream_position().unwrap(), 17);
+            }
+        }
+    }
+
+    #[test]
+    fn split_xml_bytes_without_lookup() {
+        let mut file = split_fixture(&[]);
+        let mut descriptor = [0; 24];
+        resource(&mut descriptor, 0, 2, 8, 208, 8);
+        file.seek(SeekFrom::Start(72)).unwrap();
+        file.write_all(&descriptor).unwrap();
+        file.seek(SeekFrom::Start(208)).unwrap();
+        file.write_all(&[42; 8]).unwrap();
+        file.seek(SeekFrom::Start(17)).unwrap();
+        for integrity in [false, true] {
+            let part = plan_wim_split_with_budget(&mut file, 1024, integrity)
+                .unwrap()
+                .remove(0);
+            assert_eq!(part.lookup_table, EMPTY_RESOURCE);
+            assert_eq!(part.xml.offset, 208);
+            let mut actual = Vec::new();
+            part.visit_xml_bytes(&mut file, |bytes| {
+                actual.extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(actual, [42; 8]);
             assert_eq!(file.stream_position().unwrap(), 17);
         }
     }
@@ -1278,6 +1327,42 @@ mod tests {
             assert_eq!(
                 invalid_part
                     .visit_xml_bytes(&mut file, |_| panic!("unexpected XML"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
+    fn split_xml_bytes_rejects_payload_overlap() {
+        let mut file = xml_fixture(&[42; 8]);
+        for integrity in [false, true] {
+            let mut part = plan_wim_split_with_budget(&mut file, 1024, integrity)
+                .unwrap()
+                .remove(0);
+            part.xml.offset = part.resources[0].destination_offset;
+            assert_eq!(
+                part.visit_xml_bytes(&mut file, |_| panic!("unexpected XML"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
+    fn split_xml_bytes_rejects_lookup_overlap() {
+        let mut file = xml_fixture(&[42; 8]);
+        for integrity in [false, true] {
+            let mut part = plan_wim_split_with_budget(&mut file, 1024, integrity)
+                .unwrap()
+                .remove(0);
+            part.xml.offset -= 1;
+            assert_eq!(
+                part.visit_xml_bytes(&mut file, |_| panic!("unexpected XML"))
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::InvalidData
