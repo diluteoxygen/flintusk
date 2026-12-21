@@ -550,6 +550,135 @@ mod tests {
     }
 
     #[test]
+    fn split_reference_soft_limit_and_hard_size_boundaries() {
+        // wimlib 1.14.4 grouped five 420000-byte files and 728 bytes of
+        // metadata by stored resource bytes, excluding header, XML and lookup.
+        // Its parts could exceed the requested limit by the omitted overhead.
+        let mut file = split_fixture(&[
+            (2, 728),
+            (0, 420_000),
+            (0, 420_000),
+            (0, 420_000),
+            (0, 420_000),
+            (0, 420_000),
+        ]);
+        let xml_offset = file.metadata().unwrap().len();
+        let mut xml_descriptor = [0; 24];
+        resource(&mut xml_descriptor, 0, 2, 786, xml_offset, 786);
+        file.seek(SeekFrom::Start(72)).unwrap();
+        file.write_all(&xml_descriptor).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(&[0x5a; 786]).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut before = Vec::new();
+        file.read_to_end(&mut before).unwrap();
+
+        let cases: &[(&[u64], &[u64], &[usize])] = &[
+            (&[419_999, 420_000, 420_001, 421_043], &[], &[]),
+            (
+                &[421_044, 421_045, 421_821],
+                &[1_772, 421_044, 421_044, 421_044, 421_044, 421_044],
+                &[1, 1, 1, 1, 1, 1],
+            ),
+            (
+                &[421_822, 421_823, 840_727, 840_728, 840_729, 841_093],
+                &[421_822, 421_044, 421_044, 421_044, 421_044],
+                &[2, 1, 1, 1, 1],
+            ),
+            (
+                &[841_094, 841_095, 841_871],
+                &[421_822, 841_094, 841_094],
+                &[2, 2, 2],
+            ),
+            (
+                &[841_872, 841_873],
+                &[841_872, 841_094, 421_044],
+                &[3, 2, 1],
+            ),
+        ];
+        for (limit, sizes, groups) in cases.iter().flat_map(|&(limits, sizes, groups)| {
+            limits.iter().map(move |&limit| (limit, sizes, groups))
+        }) {
+            file.seek(SeekFrom::Start(17)).unwrap();
+            let result = plan_wim_split(&mut file, limit);
+            assert_eq!(file.stream_position().unwrap(), 17);
+            if sizes.is_empty() {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            } else {
+                let parts = result.unwrap();
+                assert_eq!(
+                    parts.iter().map(|p| p.size_bytes).collect::<Vec<_>>(),
+                    sizes
+                );
+                assert_eq!(
+                    parts.iter().map(|p| p.resources.len()).collect::<Vec<_>>(),
+                    groups
+                );
+                assert_eq!(
+                    parts
+                        .iter()
+                        .flat_map(|p| p.resources.iter().map(|r| r.lookup_index))
+                        .collect::<Vec<_>>(),
+                    [0, 1, 2, 3, 4, 5]
+                );
+                for part in parts {
+                    assert!(part.size_bytes <= limit);
+                    assert_eq!(part.xml.stored_size, 786);
+                    assert_eq!(part.xml.offset + 786, part.size_bytes);
+                    assert_eq!(
+                        part.lookup_table.stored_size,
+                        part.resources.len() as u64 * 50
+                    );
+                    assert_eq!(
+                        part.lookup_table.offset + part.lookup_table.stored_size,
+                        part.xml.offset
+                    );
+                }
+            }
+            file.seek(SeekFrom::Start(0)).unwrap();
+            let mut after = Vec::new();
+            file.read_to_end(&mut after).unwrap();
+            assert!(after == before);
+        }
+    }
+
+    #[test]
+    fn split_reference_metadata_only_limit() {
+        // An empty captured image had 128 bytes of metadata and 762 of XML.
+        // wimlib emitted a 1148-byte part even below the metadata size.
+        let mut file = split_fixture(&[(2, 128)]);
+        let xml_offset = file.metadata().unwrap().len();
+        let mut descriptor = [0; 24];
+        resource(&mut descriptor, 0, 2, 762, xml_offset, 762);
+        file.seek(SeekFrom::Start(72)).unwrap();
+        file.write_all(&descriptor).unwrap();
+        file.set_len(xml_offset + 762).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut before = Vec::new();
+        file.read_to_end(&mut before).unwrap();
+        for limit in [127, 128, 129, 969, 970, 971, 1147, 1148, 1149] {
+            file.seek(SeekFrom::Start(17)).unwrap();
+            let result = plan_wim_split(&mut file, limit);
+            assert_eq!(file.stream_position().unwrap(), 17);
+            if limit < 1148 {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            } else {
+                let parts = result.unwrap();
+                assert_eq!(parts.len(), 1);
+                assert_eq!(parts[0].size_bytes, 1148);
+                assert_eq!(parts[0].resources.len(), 1);
+                assert_eq!(parts[0].resources[0].destination_offset, 208);
+                assert_eq!(parts[0].lookup_table.offset, 336);
+                assert_eq!(parts[0].xml.offset, 386);
+            }
+            file.seek(SeekFrom::Start(0)).unwrap();
+            let mut after = Vec::new();
+            file.read_to_end(&mut after).unwrap();
+            assert!(after == before);
+        }
+    }
+
+    #[test]
     fn split_exact_fit_and_one_byte_overflow() {
         let mut file = split_fixture(&[(0, 20), (2, 10)]);
         let parts = plan_wim_split(&mut file, 338).unwrap();
