@@ -210,6 +210,20 @@ pub struct WimSplitPart {
     pub integrity: WimResource,
 }
 
+impl WimSplitPart {
+    /// Return the Windows installation split filename for this part.
+    pub fn install_filename(&self) -> io::Result<String> {
+        if self.part_number == 0 || self.part_number > self.total_parts {
+            return Err(invalid("invalid WIM part number"));
+        }
+        if self.part_number == 1 {
+            Ok("install.swm".into())
+        } else {
+            Ok(format!("install{}.swm", self.part_number))
+        }
+    }
+}
+
 struct PartPlacement {
     covered_bytes: u64,
     resources: Vec<WimResourcePlacement>,
@@ -887,6 +901,10 @@ mod tests {
                     assert_eq!(part.total_parts, count);
                     assert_eq!(part.size_bytes, limit);
                 }
+                assert_eq!(parts[0].install_filename().unwrap(), "install.swm");
+                if count > 1 {
+                    assert_eq!(parts[1].install_filename().unwrap(), "install2.swm");
+                }
                 assert_eq!(file.stream_position().unwrap(), 17);
             }
         }
@@ -909,10 +927,29 @@ mod tests {
                 assert_eq!(part.resources.len(), 1);
             }
             assert_eq!(file.stream_position().unwrap(), 17);
+            assert_eq!(parts[9].install_filename().unwrap(), "install10.swm");
+            assert_eq!(
+                parts.last().unwrap().install_filename().unwrap(),
+                "install65535.swm"
+            );
             let error = plan_wim_split_with_budget(&mut overflow, limit, integrity).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert_eq!(error.to_string(), "too many WIM parts");
             assert_eq!(overflow.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
+    fn split_part_filename_rejects_invalid_numbers() {
+        let mut file = split_fixture(&[(0, 1)]);
+        let mut part = plan_wim_split(&mut file, 259).unwrap().remove(0);
+        for (number, total) in [(0, 1), (2, 1), (1, 0), (0, 0), (u16::MAX, u16::MAX - 1)] {
+            part.part_number = number;
+            part.total_parts = total;
+            assert_eq!(
+                part.install_filename().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
         }
     }
 
