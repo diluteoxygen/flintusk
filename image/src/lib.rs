@@ -6,6 +6,7 @@ use std::path::Path;
 mod fat32;
 mod iso;
 mod partition;
+mod wim;
 pub use fat32::{
     Fat32Allocation, Fat32DataWriter, Fat32Layout, allocate_fat32, create_fat32_directory,
     create_fat32_entry, create_fat32_root_directory, create_fat32_root_entry,
@@ -19,6 +20,7 @@ pub use iso::{
     read_iso_directory, read_iso_file, read_iso_root,
 };
 pub use partition::{GptLayout, build_gpt, build_mbr};
+pub use wim::{WimHeader, WimResource, read_wim_header};
 
 #[derive(Debug, Clone, Copy)]
 pub struct RawImage {
