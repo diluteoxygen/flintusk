@@ -16,6 +16,13 @@ pub struct WimResource {
     pub original_size: u64,
 }
 
+const EMPTY_RESOURCE: WimResource = WimResource {
+    flags: 0,
+    stored_size: 0,
+    offset: 0,
+    original_size: 0,
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WimHeader {
     pub version: u32,
@@ -60,12 +67,23 @@ pub fn validate_wim_lookup_table<R: Read + Seek>(source: &mut R) -> io::Result<(
 pub struct WimResourcePlacement {
     pub lookup_index: u64,
     pub resource: WimResource,
+    pub destination_offset: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WimSplitPart {
     pub size_bytes: u64,
     pub resources: Vec<WimResourcePlacement>,
+    pub lookup_table: WimResource,
+    pub xml: WimResource,
+    pub boot_metadata: WimResource,
+    pub boot_index: u32,
+    pub integrity: WimResource,
+}
+
+struct PartPlacement {
+    size_bytes: u64,
+    resources: Vec<WimResourcePlacement>,
 }
 
 /// Plan whole lookup resources in consecutive parts, starting with all image
@@ -74,6 +92,10 @@ pub struct WimSplitPart {
 /// lookup record; the original integrity table is not carried forward.
 /// Plans are limited to one million lookup records. A boot metadata resource
 /// must match a metadata lookup record.
+/// Layout is header, stored resources, local lookup table, then stored XML.
+/// Placements retain source descriptors and supply their part-local offsets.
+/// Each lookup record will use the containing part number. XML retains its
+/// source encoding; boot metadata points to its relocated record in part one.
 /// Part numbers are implicit (one-based), and lookup indices are zero-based.
 /// Restores the original stream position on success or error.
 pub fn plan_wim_split<R: Read + Seek>(
@@ -97,7 +119,7 @@ fn plan_split<R: Read + Seek>(source: &mut R, limit: u64) -> io::Result<Vec<WimS
     if overhead > limit {
         return Err(invalid("WIM part overhead exceeds size limit"));
     }
-    let empty_part = || WimSplitPart {
+    let empty_part = || PartPlacement {
         size_bytes: overhead,
         resources: Vec::new(),
     };
@@ -137,6 +159,7 @@ fn plan_split<R: Read + Seek>(source: &mut R, limit: u64) -> io::Result<Vec<WimS
             part.resources.push(WimResourcePlacement {
                 lookup_index,
                 resource,
+                destination_offset: 0,
             });
             Ok(())
         })?;
@@ -144,7 +167,75 @@ fn plan_split<R: Read + Seek>(source: &mut R, limit: u64) -> io::Result<Vec<WimS
             return Err(invalid("WIM boot metadata has no matching lookup record"));
         }
     }
-    Ok(parts)
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(index, part)| {
+            layout_part(&header, part.resources, part.size_bytes, index == 0, limit)
+        })
+        .collect()
+}
+
+fn layout_part(
+    header: &WimHeader,
+    mut resources: Vec<WimResourcePlacement>,
+    budget: u64,
+    first_part: bool,
+    limit: u64,
+) -> io::Result<WimSplitPart> {
+    let mut offset = HEADER_SIZE as u64;
+    let mut boot_metadata = EMPTY_RESOURCE;
+    let mut place = |resource: WimResource| -> io::Result<WimResource> {
+        let relocated = WimResource { offset, ..resource };
+        offset = offset
+            .checked_add(resource.stored_size)
+            .ok_or_else(|| invalid("WIM part layout overflows"))?;
+        Ok(relocated)
+    };
+    for placement in &mut resources {
+        let relocated = place(placement.resource)?;
+        placement.destination_offset = relocated.offset;
+        if first_part
+            && placement.resource.stored_size != 0
+            && placement.resource == header.boot_metadata
+            && boot_metadata == EMPTY_RESOURCE
+        {
+            boot_metadata = relocated;
+        }
+    }
+    let lookup_size = (resources.len() as u64)
+        .checked_mul(LOOKUP_RECORD_SIZE as u64)
+        .filter(|size| *size <= RESOURCE_SIZE_MASK)
+        .ok_or_else(|| invalid("WIM lookup table size overflows"))?;
+    let lookup_table = if lookup_size == 0 {
+        EMPTY_RESOURCE
+    } else {
+        place(WimResource {
+            flags: RESOURCE_METADATA,
+            stored_size: lookup_size,
+            offset: 0,
+            original_size: lookup_size,
+        })?
+    };
+    let xml = if header.xml.stored_size == 0 && header.xml.original_size == 0 {
+        EMPTY_RESOURCE
+    } else {
+        place(header.xml)?
+    };
+    if offset != budget || offset > limit {
+        return Err(invalid(
+            "WIM part layout exceeds or differs from placement budget",
+        ));
+    }
+    Ok(WimSplitPart {
+        size_bytes: offset,
+        resources,
+        lookup_table,
+        xml,
+        boot_metadata,
+        boot_index: if first_part { header.boot_index } else { 0 },
+        integrity: EMPTY_RESOURCE,
+    })
 }
 
 fn visit_lookup<R: Read + Seek>(
@@ -415,6 +506,111 @@ mod tests {
             parts.iter().map(|p| p.size_bytes).collect::<Vec<_>>(),
             [278, 274]
         );
+    }
+
+    #[test]
+    fn split_layout_exact_fit_and_multiple_parts() {
+        let mut file = fixture(&lookup_fixture(), 2128);
+        // Match the boot metadata record, retaining the XML and integrity resources.
+        file.seek(SeekFrom::Start(96)).unwrap();
+        let mut descriptor = [0; 24];
+        resource(&mut descriptor, 0, 2, 12, 256, 12);
+        file.write_all(&descriptor).unwrap();
+        let parts = plan_wim_split(&mut file, 336).unwrap();
+        assert_eq!(parts.len(), 1);
+        let part = &parts[0];
+        assert_eq!(part.size_bytes, 336);
+        assert_eq!(part.resources[0].destination_offset, 208);
+        assert_eq!(part.resources[1].destination_offset, 220);
+        assert_eq!(part.resources[1].resource.offset, 306);
+        assert_eq!(
+            part.lookup_table,
+            WimResource {
+                flags: 2,
+                stored_size: 100,
+                offset: 228,
+                original_size: 100
+            }
+        );
+        assert_eq!(
+            part.xml,
+            WimResource {
+                flags: 4,
+                stored_size: 8,
+                offset: 328,
+                original_size: 32
+            }
+        );
+        assert_eq!(
+            part.boot_metadata,
+            WimResource {
+                flags: 2,
+                stored_size: 12,
+                offset: 208,
+                original_size: 12
+            }
+        );
+        assert_eq!(part.boot_index, 2);
+        assert_eq!(part.integrity, EMPTY_RESOURCE);
+
+        let parts = plan_wim_split(&mut file, 335).unwrap();
+        assert_eq!(parts.len(), 2);
+        for (part, (size, lookup_offset, xml_offset)) in
+            parts.iter().zip([(278, 220, 270), (274, 216, 266)])
+        {
+            assert_eq!(part.size_bytes, size);
+            assert_eq!(part.resources[0].destination_offset, 208);
+            assert_eq!(part.lookup_table.offset, lookup_offset);
+            assert_eq!(part.lookup_table.stored_size, 50);
+            assert_eq!(part.xml.offset, xml_offset);
+            assert_eq!(part.xml.offset + part.xml.stored_size, part.size_bytes);
+            assert_eq!(part.integrity, EMPTY_RESOURCE);
+        }
+        assert_eq!(parts[0].boot_metadata.offset, 208);
+        assert_eq!(parts[0].boot_index, 2);
+        assert_eq!(parts[1].boot_metadata, EMPTY_RESOURCE);
+        assert_eq!(parts[1].boot_index, 0);
+    }
+
+    #[test]
+    fn split_layout_absent_metadata_and_empty_part() {
+        let mut file = split_fixture(&[]);
+        let parts = plan_wim_split(&mut file, 208).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].size_bytes, 208);
+        assert_eq!(parts[0].lookup_table, EMPTY_RESOURCE);
+        assert_eq!(parts[0].xml, EMPTY_RESOURCE);
+        assert_eq!(parts[0].boot_metadata, EMPTY_RESOURCE);
+        assert_eq!(parts[0].boot_index, 0);
+        assert_eq!(parts[0].integrity, EMPTY_RESOURCE);
+
+        let mut file = split_fixture(&[(0, 0), (0, 10)]);
+        let parts = plan_wim_split(&mut file, 268).unwrap();
+        assert_eq!(parts.len(), 2);
+        for part in &parts {
+            assert_eq!(part.resources[0].destination_offset, 208);
+            assert_eq!(part.boot_metadata, EMPTY_RESOURCE);
+            assert_eq!(part.boot_index, 0);
+            assert_eq!(part.lookup_table.offset + 50, part.size_bytes);
+        }
+    }
+
+    #[test]
+    fn split_layout_rejects_arithmetic_overflow_and_budget_mismatch() {
+        let mut file = split_fixture(&[(0, 1)]);
+        let header = read_wim_header(&mut file).unwrap();
+        let mut resources = vec![WimResourcePlacement {
+            lookup_index: 0,
+            resource: WimResource {
+                stored_size: u64::MAX,
+                ..EMPTY_RESOURCE
+            },
+            destination_offset: 0,
+        }];
+        assert!(layout_part(&header, resources.clone(), u64::MAX, true, u64::MAX).is_err());
+        resources[0].resource.stored_size = 1;
+        assert!(layout_part(&header, resources.clone(), 258, true, 259).is_err());
+        assert!(layout_part(&header, resources, 259, true, 258).is_err());
     }
 
     #[test]
