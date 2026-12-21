@@ -88,13 +88,15 @@ struct PartPlacement {
     resources: Vec<WimResourcePlacement>,
 }
 
-/// Plan whole lookup resources in consecutive parts, starting with all image
-/// metadata in part one. Each part budgets the header, stored XML and one
+/// Plan whole lookup resources in ascending file offset order, reserving all
+/// image metadata in part one. Each part budgets the header, stored XML and one
 /// lookup record per placed resource. Boot metadata is represented by its
 /// lookup record; the original integrity table is not carried forward.
 /// Plans are limited to one million lookup records. A boot metadata resource
 /// must match a metadata lookup record.
-/// Layout is header, stored resources, local lookup table, then stored XML.
+/// Layout is header, file resources, image metadata, local lookup table, then XML.
+/// Placements are in lookup table order: metadata in source lookup order first,
+/// followed by files in ascending source offset order.
 /// Placements retain source descriptors and supply their part-local offsets.
 /// Each lookup record will use the containing part number. XML retains its
 /// source encoding. A single-part plan retains the relocated boot metadata
@@ -132,45 +134,53 @@ fn plan_split<R: Read + Seek>(source: &mut R, limit: u64) -> io::Result<Vec<WimS
     let boot = header.boot_metadata;
     let mut boot_matched =
         header.boot_index == 0 && boot.stored_size == 0 && boot.original_size == 0;
-    for metadata in [true, false] {
-        visit_lookup(source, &header, |lookup_index, resource| {
-            if (resource.flags & RESOURCE_METADATA != 0) != metadata {
-                return Ok(());
-            }
-            if metadata && boot.stored_size != 0 && resource == boot {
+    let mut metadata = Vec::new();
+    let mut files = Vec::new();
+    visit_lookup(source, &header, |lookup_index, resource| {
+        let placement = WimResourcePlacement {
+            lookup_index,
+            resource,
+            destination_offset: 0,
+        };
+        if resource.flags & RESOURCE_METADATA != 0 {
+            if boot.stored_size != 0 && resource == boot {
                 boot_matched = true;
             }
-            let cost = resource
-                .stored_size
-                .checked_add(LOOKUP_RECORD_SIZE as u64)
-                .ok_or_else(|| invalid("WIM resource placement size overflows"))?;
-            if cost > limit - overhead {
-                return Err(invalid("WIM resource exceeds part size limit"));
-            }
-            if cost > limit - parts.last().unwrap().size_bytes {
-                if metadata {
-                    return Err(invalid("WIM metadata exceeds first part size limit"));
-                }
-                if parts.len() == usize::from(u16::MAX) {
-                    return Err(invalid("too many WIM parts"));
-                }
-                parts.push(empty_part());
-            }
-            let part = parts.last_mut().unwrap();
-            part.size_bytes = part
-                .size_bytes
-                .checked_add(cost)
-                .ok_or_else(|| invalid("WIM part size overflows"))?;
-            part.resources.push(WimResourcePlacement {
-                lookup_index,
-                resource,
-                destination_offset: 0,
-            });
-            Ok(())
-        })?;
-        if !boot_matched {
-            return Err(invalid("WIM boot metadata has no matching lookup record"));
+            metadata.push(placement);
+        } else {
+            files.push(placement);
         }
+        Ok(())
+    })?;
+    if !boot_matched {
+        return Err(invalid("WIM boot metadata has no matching lookup record"));
+    }
+    files.sort_unstable_by_key(|p| (p.resource.offset, p.lookup_index));
+    // Reserve metadata space before grouping files into parts.
+    for placement in metadata.into_iter().chain(files) {
+        let cost = placement
+            .resource
+            .stored_size
+            .checked_add(LOOKUP_RECORD_SIZE as u64)
+            .ok_or_else(|| invalid("WIM resource placement size overflows"))?;
+        if cost > limit - overhead {
+            return Err(invalid("WIM resource exceeds part size limit"));
+        }
+        if cost > limit - parts.last().unwrap().size_bytes {
+            if placement.resource.flags & RESOURCE_METADATA != 0 {
+                return Err(invalid("WIM metadata exceeds first part size limit"));
+            }
+            if parts.len() == usize::from(u16::MAX) {
+                return Err(invalid("too many WIM parts"));
+            }
+            parts.push(empty_part());
+        }
+        let part = parts.last_mut().unwrap();
+        part.size_bytes = part
+            .size_bytes
+            .checked_add(cost)
+            .ok_or_else(|| invalid("WIM part size overflows"))?;
+        part.resources.push(placement);
     }
     let single_part = parts.len() == 1;
     parts
@@ -195,7 +205,9 @@ fn layout_part(
             .ok_or_else(|| invalid("WIM part layout overflows"))?;
         Ok(relocated)
     };
-    for placement in &mut resources {
+    let metadata_count = resources.partition_point(|p| p.resource.flags & RESOURCE_METADATA != 0);
+    let (metadata, files) = resources.split_at_mut(metadata_count);
+    for placement in files.iter_mut().chain(metadata) {
         let relocated = place(placement.resource)?;
         placement.destination_offset = relocated.offset;
         if single_part
@@ -564,8 +576,8 @@ mod tests {
         assert_eq!(parts.len(), 1);
         let part = &parts[0];
         assert_eq!(part.size_bytes, 336);
-        assert_eq!(part.resources[0].destination_offset, 208);
-        assert_eq!(part.resources[1].destination_offset, 220);
+        assert_eq!(part.resources[0].destination_offset, 216);
+        assert_eq!(part.resources[1].destination_offset, 208);
         assert_eq!(part.resources[1].resource.offset, 306);
         assert_eq!(
             part.lookup_table,
@@ -590,7 +602,7 @@ mod tests {
             WimResource {
                 flags: 2,
                 stored_size: 12,
-                offset: 208,
+                offset: 216,
                 original_size: 12
             }
         );

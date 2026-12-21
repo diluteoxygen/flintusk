@@ -1557,6 +1557,106 @@ fn install_wim_split_layout_matches_across_extent_boundaries() {
     }
 }
 
+// Physical resource sizes and offsets from the uncompressed wimlib split fixture.
+fn ordered_wim_fixture(order: &[usize]) -> Vec<u8> {
+    let sizes = [620_000u64, 410_000, 380_000, 270_000, 190_000, 768, 32];
+    let offsets = [
+        208u64, 620_208, 1_030_208, 1_410_208, 1_680_208, 1_870_208, 1_870_976,
+    ];
+    let table = 1_871_008;
+    let table_size = order.len() * 50;
+    let mut bytes = split_wim_fixture();
+    bytes.resize(table + table_size + 798, 0);
+    bytes[48..148].fill(0);
+    bytes[44..48]
+        .copy_from_slice(&(order.iter().filter(|&&i| i >= 5).count() as u32).to_le_bytes());
+    let mut resource = |at: usize, flags: u8, size: u64, offset: u64| {
+        bytes[at..at + 8].copy_from_slice(&(size | (u64::from(flags) << 56)).to_le_bytes());
+        bytes[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
+        bytes[at + 16..at + 24].copy_from_slice(&size.to_le_bytes());
+    };
+    resource(48, 2, table_size as u64, table as u64);
+    resource(72, 2, 798, (table + table_size) as u64);
+    for (index, &id) in order.iter().enumerate() {
+        resource(
+            table + index * 50,
+            if id >= 5 { 2 } else { 0 },
+            sizes[id],
+            offsets[id],
+        );
+    }
+    for index in 0..order.len() {
+        let at = table + index * 50 + 24;
+        bytes[at..at + 2].copy_from_slice(&1u16.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn wim_split_matches_reference_physical_order() {
+    use std::io::Read;
+
+    for order in [[5, 4, 3, 2, 1, 0], [2, 4, 5, 0, 3, 1]] {
+        let bytes = ordered_wim_fixture(&order);
+        let mut source = file(&bytes);
+        for (limit, expected) in [
+            (
+                10 << 20,
+                vec![vec![
+                    (5, 1_870_208),
+                    (0, 208),
+                    (1, 620_208),
+                    (2, 1_030_208),
+                    (3, 1_410_208),
+                    (4, 1_680_208),
+                ]],
+            ),
+            (
+                1 << 20,
+                vec![
+                    vec![(5, 1_030_208), (0, 208), (1, 620_208)],
+                    vec![(2, 208), (3, 380_208), (4, 650_208)],
+                ],
+            ),
+        ] {
+            source.seek(SeekFrom::Start(123)).unwrap();
+            let parts = flintusk_image::plan_wim_split(&mut source, limit).unwrap();
+            assert_eq!(source.stream_position().unwrap(), 123);
+            assert_eq!(parts.len(), expected.len());
+            for (part, expected) in parts.iter().zip(expected) {
+                let actual: Vec<_> = part
+                    .resources
+                    .iter()
+                    .map(|r| (r.lookup_index, r.destination_offset))
+                    .collect();
+                let expected: Vec<_> = expected
+                    .into_iter()
+                    .map(|(id, offset)| {
+                        (order.iter().position(|&i| i == id).unwrap() as u64, offset)
+                    })
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+            source.rewind().unwrap();
+            let mut actual_bytes = Vec::new();
+            source.read_to_end(&mut actual_bytes).unwrap();
+            assert_eq!(actual_bytes, bytes);
+        }
+    }
+}
+
+#[test]
+fn wim_split_preserves_metadata_lookup_order() {
+    let bytes = ordered_wim_fixture(&[6, 4, 5, 0]);
+    let parts = flintusk_image::plan_wim_split(&mut file(&bytes), 10 << 20).unwrap();
+    let actual: Vec<_> = parts[0]
+        .resources
+        .iter()
+        .map(|r| (r.lookup_index, r.destination_offset))
+        .collect();
+    assert_eq!(actual, [(0, 810_208), (2, 810_240), (3, 208), (1, 620_208)]);
+}
+
 #[test]
 fn install_wim_split_missing_path() {
     let sources = record(b"SOURCES", 20, 2048, 2);
