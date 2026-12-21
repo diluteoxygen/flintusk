@@ -10,7 +10,8 @@ pub use fat32::{
     Fat32Allocation, Fat32DataWriter, Fat32Layout, allocate_fat32, create_fat32_directory,
     create_fat32_entry, create_fat32_root_directory, create_fat32_root_entry,
     extract_iso_file_to_fat32, extract_iso_file_to_fat32_directory, extract_uefi_x64_to_fat32,
-    extract_windows_boot_wim_to_fat32, fat32_layout, format_fat32,
+    extract_windows_boot_wim_to_fat32, extract_windows_install_wim_to_fat32, fat32_layout,
+    format_fat32,
 };
 pub use iso::{
     IsoEntry, IsoLayout, copy_iso_file, detect_iso, find_uefi_x64, find_windows_boot_wim,

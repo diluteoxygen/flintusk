@@ -1,4 +1,6 @@
-use crate::iso::{IsoEntry, copy_iso_file, find_uefi_x64, find_windows_boot_wim};
+use crate::iso::{
+    IsoEntry, copy_iso_file, find_uefi_x64, find_windows_boot_wim, find_windows_install_wim,
+};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
@@ -830,14 +832,51 @@ pub fn extract_windows_boot_wim_to_fat32<R: Read + Seek>(
     offset: u64,
     capacity: u64,
 ) -> io::Result<()> {
-    let entry = find_windows_boot_wim(source)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ISO has no Windows boot.wim"))?;
+    let entry = find_windows_boot_wim(source)?;
+    extract_windows_wim_to_fat32(source, entry, file, offset, capacity, "BOOT.WIM")
+}
+
+/// Extract SOURCES/INSTALL.WIM from an ISO into a formatted FAT32 partition.
+/// Supports single-extent files within the FAT32 file size limit.
+/// Reuses SOURCES if present, preserving existing files. Validation, cursor
+/// restoration and access requirements follow extract_windows_boot_wim_to_fat32.
+pub fn extract_windows_install_wim_to_fat32<R: Read + Seek>(
+    source: &mut R,
+    file: &File,
+    offset: u64,
+    capacity: u64,
+) -> io::Result<()> {
+    let entry = find_windows_install_wim(source)?;
+    extract_windows_wim_to_fat32(source, entry, file, offset, capacity, "INSTALL.WIM")
+}
+
+fn extract_windows_wim_to_fat32<R: Read + Seek>(
+    source: &mut R,
+    entry: Option<IsoEntry>,
+    file: &File,
+    offset: u64,
+    capacity: u64,
+    name: &str,
+) -> io::Result<()> {
+    let entry = entry.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("ISO has no Windows {}", name.to_ascii_lowercase()),
+        )
+    })?;
     if entry.size_bytes == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "empty Windows boot.wim",
+            format!("empty Windows {}", name.to_ascii_lowercase()),
         ));
     }
+    if entry.size_bytes > u64::from(u32::MAX) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an ISO file within the FAT32 file size limit",
+        ));
+    }
+    let encoded_name = short_name(name)?;
     let (layout, hidden_sectors) = checked_partition(file, offset, capacity)?;
     let free = allocation_metadata(file, offset, layout, hidden_sectors)?;
     let cluster_bytes = u64::from(layout.sectors_per_cluster) * SECTOR_SIZE;
@@ -854,7 +893,7 @@ pub fn extract_windows_boot_wim_to_fat32<R: Read + Seek>(
             directory,
             root + u64::from(sources - 2) * cluster_bytes,
         )?;
-        directory_entry_slot(directory, b"BOOT    WIM", 0)?;
+        directory_entry_slot(directory, &encoded_name, 0)?;
     }
     let required = u64::from(sources.is_none()) + entry.size_bytes.div_ceil(cluster_bytes);
     if required > u64::from(free) {
@@ -867,7 +906,7 @@ pub fn extract_windows_boot_wim_to_fat32<R: Read + Seek>(
         Some(cluster) => cluster,
         None => create_fat32_directory(file, offset, capacity, 2, "SOURCES")?,
     };
-    extract_iso_file_to_fat32_directory(source, &entry, file, offset, capacity, sources, "BOOT.WIM")
+    extract_iso_file_to_fat32_directory(source, &entry, file, offset, capacity, sources, name)
 }
 
 fn existing_directory(directory: &[u8], name: &[u8; 11]) -> io::Result<Option<u32>> {

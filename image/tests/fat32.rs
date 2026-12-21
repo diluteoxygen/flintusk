@@ -2282,12 +2282,16 @@ fn extracts_uefi_loader_with_exact_remaining_capacity_and_existing_directories()
 }
 
 fn boot_wim_iso_fixture(payload: &[u8]) -> Vec<u8> {
+    windows_wim_iso_fixture(b"BOOT.WIM;1", payload)
+}
+
+fn windows_wim_iso_fixture(name: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut data = vec![0; 2048];
     data.extend_from_slice(payload);
     let (mut iso, _) = iso_fixture(&data);
     for (block, name, extent, size, flags) in [
         (18, b"SOURCES".as_slice(), 19u32, 2048u32, 2),
-        (19, b"BOOT.WIM;1".as_slice(), 20, payload.len() as u32, 0),
+        (19, name, 20, payload.len() as u32, 0),
     ] {
         let length = 33 + name.len() + usize::from(name.len().is_multiple_of(2));
         let record = &mut iso[block * 2048..block * 2048 + length];
@@ -2454,5 +2458,155 @@ fn rejects_windows_boot_wim_with_insufficient_clusters_without_writes() {
         assert_eq!(source.stream_position().unwrap(), 123);
         assert!(read_at(&mut file, 0, original.len()) == original);
         assert_extraction_bounds(&mut file, capacity);
+    }
+}
+
+#[test]
+fn extracts_windows_install_wim_preserving_boot_wim_and_rejects_duplicates() {
+    use flintusk_image::{
+        extract_windows_boot_wim_to_fat32, extract_windows_install_wim_to_fat32, format_fat32,
+    };
+    use std::io::{Seek, SeekFrom, Write};
+
+    let payload: Vec<u8> = (0..1025).map(|i| (i % 251) as u8).collect();
+    for with_boot in [false, true] {
+        let capacity = MIN_SECTORS * SECTOR;
+        let mut file = fixture(capacity + 2 * SECTOR);
+        let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+        let root = SECTOR + u64::from(layout.first_data_sector) * SECTOR;
+        assert_eq!(layout.sectors_per_cluster, 1);
+        let boot_payload = b"existing boot image";
+        if with_boot {
+            let mut boot = tempfile::tempfile().unwrap();
+            boot.write_all(&boot_wim_iso_fixture(boot_payload)).unwrap();
+            extract_windows_boot_wim_to_fat32(&mut boot, &file, SECTOR, capacity).unwrap();
+        }
+        let mut source = tempfile::tempfile().unwrap();
+        source
+            .write_all(&windows_wim_iso_fixture(b"INSTALL.WIM;1", &payload))
+            .unwrap();
+        source.seek(SeekFrom::Start(123)).unwrap();
+        file.seek(SeekFrom::Start(77)).unwrap();
+
+        extract_windows_install_wim_to_fat32(&mut source, &file, SECTOR, capacity).unwrap();
+
+        assert_eq!(source.stream_position().unwrap(), 123);
+        assert_eq!(file.stream_position().unwrap(), 77);
+        let sources = read_at(&mut file, root, 32);
+        assert_eq!(&sources[..11], b"SOURCES    ");
+        assert_eq!(sources[11], 0x10);
+        assert_eq!(&sources[26..28], &3u16.to_le_bytes());
+        assert_eq!(read_at(&mut file, root + 32, 32), [0; 32]);
+        let sources_offset = root + SECTOR;
+        if with_boot {
+            let boot_entry = read_at(&mut file, sources_offset + 64, 32);
+            assert_eq!(&boot_entry[..11], b"BOOT    WIM");
+            assert_eq!(&boot_entry[26..28], &4u16.to_le_bytes());
+            assert_eq!(
+                &boot_entry[28..32],
+                &(boot_payload.len() as u32).to_le_bytes()
+            );
+            assert_eq!(
+                read_at(&mut file, root + 2 * SECTOR, boot_payload.len()),
+                boot_payload
+            );
+        }
+        let cluster = if with_boot { 5u16 } else { 4u16 };
+        let entry_offset = sources_offset + if with_boot { 96 } else { 64 };
+        let mut expected = [0; 32];
+        expected[..11].copy_from_slice(b"INSTALL WIM");
+        expected[11] = 0x20;
+        expected[26..28].copy_from_slice(&cluster.to_le_bytes());
+        expected[28..32].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        assert_eq!(read_at(&mut file, entry_offset, 32), expected);
+        assert_eq!(read_at(&mut file, entry_offset + 32, 32), [0; 32]);
+        let payload_offset = root + u64::from(cluster - 2) * SECTOR;
+        assert_eq!(read_at(&mut file, payload_offset, payload.len()), payload);
+        assert_eq!(read_at(&mut file, payload_offset + 1025, 511), [0; 511]);
+        assert_extraction_bounds(&mut file, capacity);
+
+        let original = read_at(&mut file, 0, (capacity + 2 * SECTOR) as usize);
+        assert_eq!(
+            extract_windows_install_wim_to_fat32(&mut source, &file, SECTOR, capacity)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(source.stream_position().unwrap(), 123);
+        assert!(read_at(&mut file, 0, original.len()) == original);
+    }
+}
+
+#[test]
+fn rejects_invalid_windows_install_wim_without_writes() {
+    use flintusk_image::{extract_windows_install_wim_to_fat32, format_fat32};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let mut file = fixture(capacity + 2 * SECTOR);
+    format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let original = read_at(&mut file, 0, (capacity + 2 * SECTOR) as usize);
+    let mut multi_extent = windows_wim_iso_fixture(b"INSTALL.WIM;1", b"wim");
+    multi_extent[19 * 2048 + 25] = 0x80;
+    for (iso, kind) in [
+        (boot_wim_iso_fixture(b"wim"), ErrorKind::NotFound),
+        (
+            windows_wim_iso_fixture(b"INSTALL.WIM;1", &[]),
+            ErrorKind::InvalidData,
+        ),
+        (multi_extent, ErrorKind::InvalidData),
+    ] {
+        let mut source = tempfile::tempfile().unwrap();
+        source.write_all(&iso).unwrap();
+        source.seek(SeekFrom::Start(123)).unwrap();
+        assert_eq!(
+            extract_windows_install_wim_to_fat32(&mut source, &file, SECTOR, capacity)
+                .unwrap_err()
+                .kind(),
+            kind
+        );
+        assert_eq!(source.stream_position().unwrap(), 123);
+        assert!(read_at(&mut file, 0, original.len()) == original);
+    }
+}
+
+#[test]
+fn rejects_windows_install_wim_with_insufficient_clusters_without_writes() {
+    use flintusk_image::{
+        allocate_fat32, extract_windows_boot_wim_to_fat32, extract_windows_install_wim_to_fat32,
+        format_fat32,
+    };
+    use std::io::{Seek, SeekFrom, Write};
+
+    for with_boot in [false, true] {
+        let capacity = MIN_SECTORS * SECTOR;
+        let mut file = fixture(capacity + 2 * SECTOR);
+        let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+        if with_boot {
+            let mut boot = tempfile::tempfile().unwrap();
+            boot.write_all(&boot_wim_iso_fixture(b"boot")).unwrap();
+            extract_windows_boot_wim_to_fat32(&mut boot, &file, SECTOR, capacity).unwrap();
+        }
+        allocate_fat32(
+            &file,
+            SECTOR,
+            capacity,
+            u64::from(layout.cluster_count - 3) * SECTOR,
+        )
+        .unwrap();
+        let original = read_at(&mut file, 0, (capacity + 2 * SECTOR) as usize);
+        let mut source = tempfile::tempfile().unwrap();
+        source
+            .write_all(&windows_wim_iso_fixture(b"INSTALL.WIM;1", &[0x42; 513]))
+            .unwrap();
+        source.seek(SeekFrom::Start(123)).unwrap();
+        assert_eq!(
+            extract_windows_install_wim_to_fat32(&mut source, &file, SECTOR, capacity)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::StorageFull
+        );
+        assert_eq!(source.stream_position().unwrap(), 123);
+        assert!(read_at(&mut file, 0, original.len()) == original);
     }
 }
