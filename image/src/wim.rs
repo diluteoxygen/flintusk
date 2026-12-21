@@ -279,6 +279,42 @@ impl WimSplitPart {
         result
     }
 
+    /// Visit the original 50-byte lookup records in planned lookup order.
+    /// Check each source index and resource descriptor before visiting its record.
+    /// Reference counts and digest bytes are preserved verbatim. A read or visitor
+    /// error stops traversal, possibly after earlier visits. Restores the original
+    /// stream position on success or error.
+    pub fn visit_lookup_records<R: Read + Seek>(
+        &self,
+        source: &mut R,
+        mut visit: impl FnMut(&WimResourcePlacement, &[u8; LOOKUP_RECORD_SIZE]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let position = source.stream_position()?;
+        let result = (|| {
+            let header = parse_header(source)?;
+            let count = lookup_record_count(&header)?;
+            let size = source.seek(SeekFrom::End(0))?;
+            let mut record = [0; LOOKUP_RECORD_SIZE];
+            for placement in &self.resources {
+                if placement.lookup_index >= count {
+                    return Err(invalid("WIM lookup index outside table"));
+                }
+                let offset =
+                    header.lookup_table.offset + placement.lookup_index * LOOKUP_RECORD_SIZE as u64;
+                source.seek(SeekFrom::Start(offset))?;
+                source.read_exact(&mut record)?;
+                let resource = parse_lookup_resource(&record, &header, size)?;
+                if resource != placement.resource {
+                    return Err(invalid("incompatible WIM lookup resource descriptor"));
+                }
+                visit(placement, &record)?;
+            }
+            Ok(())
+        })();
+        source.seek(SeekFrom::Start(position))?;
+        result
+    }
+
     /// Visit the original header's stored XML bytes in chunks of at most 64 KiB.
     /// Check the source range and the relocated XML layout before visiting.
     /// Absent XML yields no visits. A read or visitor error stops traversal,
@@ -608,6 +644,20 @@ fn visit_lookup<R: Read + Seek>(
     header: &WimHeader,
     mut visit: impl FnMut(u64, WimResource) -> io::Result<()>,
 ) -> io::Result<()> {
+    let count = lookup_record_count(header)?;
+    let table = header.lookup_table;
+    let size = source.seek(SeekFrom::End(0))?;
+    source.seek(SeekFrom::Start(table.offset))?;
+    let mut records = io::BufReader::new(source.take(table.stored_size));
+    let mut bytes = [0; LOOKUP_RECORD_SIZE];
+    for index in 0..count {
+        records.read_exact(&mut bytes)?;
+        visit(index, parse_lookup_resource(&bytes, header, size)?)?;
+    }
+    Ok(())
+}
+
+fn lookup_record_count(header: &WimHeader) -> io::Result<u64> {
     if header.version != 0x10d00 || header.total_parts != 1 {
         return Err(invalid("unsupported WIM version or split layout"));
     }
@@ -618,29 +668,26 @@ fn visit_lookup<R: Read + Seek>(
     if !table.stored_size.is_multiple_of(LOOKUP_RECORD_SIZE as u64) {
         return Err(invalid("misaligned WIM lookup table"));
     }
+    Ok(table.stored_size / LOOKUP_RECORD_SIZE as u64)
+}
 
-    let size = source.seek(SeekFrom::End(0))?;
-    source.seek(SeekFrom::Start(table.offset))?;
-    let mut records = io::BufReader::new(source.take(table.stored_size));
-    let mut bytes = [0; LOOKUP_RECORD_SIZE];
-    for index in 0..table.stored_size / LOOKUP_RECORD_SIZE as u64 {
-        records.read_exact(&mut bytes)?;
-        let resource = parse_resource(&bytes[..24], size)?;
-        let part = u16::from_le_bytes(bytes[24..26].try_into().unwrap());
-        if part != header.part_number {
-            return Err(invalid("unsupported WIM resource part number"));
-        }
-        if resource.flags & !(RESOURCE_METADATA | RESOURCE_COMPRESSED) != 0 {
-            return Err(invalid("unsupported WIM lookup resource layout"));
-        }
-        if resource.flags & RESOURCE_COMPRESSED == 0
-            && resource.stored_size != resource.original_size
-        {
-            return Err(invalid("inconsistent uncompressed WIM resource size"));
-        }
-        visit(index, resource)?;
+fn parse_lookup_resource(
+    bytes: &[u8; LOOKUP_RECORD_SIZE],
+    header: &WimHeader,
+    size: u64,
+) -> io::Result<WimResource> {
+    let resource = parse_resource(&bytes[..24], size)?;
+    let part = u16::from_le_bytes(bytes[24..26].try_into().unwrap());
+    if part != header.part_number {
+        return Err(invalid("unsupported WIM resource part number"));
     }
-    Ok(())
+    if resource.flags & !(RESOURCE_METADATA | RESOURCE_COMPRESSED) != 0 {
+        return Err(invalid("unsupported WIM lookup resource layout"));
+    }
+    if resource.flags & RESOURCE_COMPRESSED == 0 && resource.stored_size != resource.original_size {
+        return Err(invalid("inconsistent uncompressed WIM resource size"));
+    }
+    Ok(resource)
 }
 
 fn parse_header<R: Read + Seek>(source: &mut R) -> io::Result<WimHeader> {
@@ -1051,6 +1098,120 @@ mod tests {
                 [0, 3, 2, 1, 4]
             );
         }
+    }
+
+    #[test]
+    fn split_lookup_records_planned_order() {
+        for integrity in [false, true] {
+            let mut file = split_fixture(&[(2, 10), (0, 20), (4, 30), (6, 40), (0, 0)]);
+            let mut expected = Vec::new();
+            for index in 0..5u64 {
+                let offset = 208 + index * 50;
+                file.seek(SeekFrom::Start(offset + 26)).unwrap();
+                file.write_all(&(0x1020_3040 + index as u32).to_le_bytes())
+                    .unwrap();
+                let digest =
+                    std::array::from_fn::<_, 20, _>(|byte| (index * 20 + byte as u64) as u8);
+                file.write_all(&digest).unwrap();
+                file.seek(SeekFrom::Start(offset)).unwrap();
+                let mut record = [0; 50];
+                file.read_exact(&mut record).unwrap();
+                expected.push(record);
+            }
+            file.seek(SeekFrom::Start(17)).unwrap();
+            let parts = plan_wim_split_with_budget(&mut file, 1024, integrity).unwrap();
+            let mut indices = Vec::new();
+            parts[0]
+                .visit_lookup_records(&mut file, |placement, record| {
+                    indices.push(placement.lookup_index);
+                    assert_eq!(*record, expected[placement.lookup_index as usize]);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(indices, [0, 3, 2, 1, 4]);
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
+    fn split_lookup_records_empty_part() {
+        let mut file = split_fixture(&[]);
+        let parts = plan_wim_split(&mut file, 1024).unwrap();
+        parts[0]
+            .visit_lookup_records(&mut file, |_, _| panic!("unexpected record"))
+            .unwrap();
+        assert_eq!(file.stream_position().unwrap(), 17);
+    }
+
+    #[test]
+    fn split_lookup_records_rejects_invalid_indices() {
+        let mut file = split_fixture(&[(0, 10), (0, 20)]);
+        let parts = plan_wim_split(&mut file, 1024).unwrap();
+        for index in [2, u64::MAX / 50 + 1, u64::MAX] {
+            let mut part = parts[0].clone();
+            part.resources[0].lookup_index = index;
+            let result = part.visit_lookup_records(&mut file, |_, _| panic!("unexpected record"));
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
+    fn split_lookup_records_rejects_descriptor_mismatches() {
+        let mut file = split_fixture(&[(4, 10), (0, 20)]);
+        let parts = plan_wim_split(&mut file, 1024).unwrap();
+        let original = parts[0].resources[0].resource;
+        for resource in [
+            WimResource {
+                flags: 6,
+                ..original
+            },
+            WimResource {
+                stored_size: 9,
+                ..original
+            },
+            WimResource {
+                offset: original.offset + 1,
+                ..original
+            },
+            WimResource {
+                original_size: 11,
+                ..original
+            },
+        ] {
+            let mut part = parts[0].clone();
+            part.resources[0].resource = resource;
+            let result = part.visit_lookup_records(&mut file, |_, _| panic!("unexpected record"));
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
+    fn split_lookup_records_restores_cursor_on_read_and_visitor_errors() {
+        let mut file = split_fixture(&[(0, 10), (0, 20)]);
+        let parts = plan_wim_split(&mut file, 1024).unwrap();
+        let part = &parts[0];
+        let mut count = 0;
+        let result = part.visit_lookup_records(&mut file, |_, _| {
+            count += 1;
+            Err(io::Error::other("visitor stopped"))
+        });
+        assert_eq!(result.unwrap_err().to_string(), "visitor stopped");
+        assert_eq!(count, 1);
+        assert_eq!(file.stream_position().unwrap(), 17);
+        let mut source = ShortRead {
+            readable_end: 208 + 100 - 1,
+            source: file,
+        };
+        let mut count = 0;
+        let result = part.visit_lookup_records(&mut source, |_, _| {
+            count += 1;
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(count, 1);
+        assert_eq!(source.stream_position().unwrap(), 17);
     }
 
     #[test]
