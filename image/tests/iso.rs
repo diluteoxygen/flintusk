@@ -1163,3 +1163,146 @@ fn windows_install_wim_rejects_ambiguous_paths() {
         );
     }
 }
+
+fn sparse_install_fixture(files: &[Vec<u8>], blocks: u32) -> File {
+    let mut bytes = windows_fixture(&[record(b"SOURCES", 20, 2048, 2)], files);
+    both32(&mut bytes[16 * SECTOR + 80..16 * SECTOR + 88], blocks);
+    let source = file(&bytes);
+    source.set_len(u64::from(blocks) * SECTOR as u64).unwrap();
+    source
+}
+
+fn install_extents(source: &mut File) -> std::io::Result<Option<flintusk_image::IsoFileExtents>> {
+    source.seek(SeekFrom::Start(123)).unwrap();
+    let result = flintusk_image::find_windows_install_wim_extents(source);
+    assert_eq!(source.stream_position().unwrap(), 123);
+    result
+}
+
+#[test]
+fn windows_install_wim_multi_extent_order_and_length() {
+    let name = b"INSTALL.WIM;1";
+    let first_size = u32::MAX - 2047;
+    let first_block = 100;
+    let last_size = 4097;
+    let mut source = sparse_install_fixture(
+        &[
+            record(name, first_block, first_size, 128),
+            record(name, 24, last_size, 0),
+        ],
+        first_block + first_size / 2048,
+    );
+    let found = install_extents(&mut source).unwrap().unwrap();
+    assert_eq!(found.size_bytes, (1u64 << 32) + 2049);
+    assert_eq!(found.extents.len(), 2);
+    for (entry, (block, size)) in found
+        .extents
+        .iter()
+        .zip([(first_block, first_size), (24, last_size)])
+    {
+        assert_eq!(entry.name, "INSTALL.WIM;1");
+        assert_eq!(entry.offset_bytes, u64::from(block) * 2048);
+        assert_eq!(entry.size_bytes, u64::from(size));
+        assert!(!entry.is_dir);
+    }
+    assert_eq!(
+        flintusk_image::find_windows_install_wim(&mut source)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(source.stream_position().unwrap(), 123);
+}
+
+#[test]
+fn windows_install_wim_multi_extent_rejects_invalid_chains() {
+    let name = b"INSTALL.WIM;1";
+    let first = record(name, 24, 2048, 128);
+    let last = record(name, 25, 17, 0);
+    let mut wrapped_block = record(name, u32::MAX, 17, 0);
+    wrapped_block[1] = 1;
+    let mut inconsistent_size = last.clone();
+    inconsistent_size[17] ^= 1;
+    let mut overlong_chain = vec![record(name, 24, 16384, 128); 4];
+    overlong_chain.push(last.clone());
+    for files in [
+        vec![first.clone()],
+        vec![first.clone(), record(&[0], 20, 2048, 2), last.clone()],
+        vec![first.clone(), record(b"INSTALL.WIM", 25, 17, 0)],
+        vec![
+            first.clone(),
+            record(b"OTHER.WIM;1", 25, 17, 0),
+            last.clone(),
+        ],
+        vec![first.clone(), record(name, 25, 17, 2)],
+        vec![first.clone(), record(name, 25, 17, 1)],
+        vec![record(name, 24, 2047, 128), last.clone()],
+        vec![record(name, 24, 0, 128), last.clone()],
+        vec![first.clone(), record(name, 25, 0, 0)],
+        vec![first.clone(), record(name, 32, 1, 0)],
+        vec![first.clone(), record(name, u32::MAX, u32::MAX, 0)],
+        vec![first.clone(), wrapped_block],
+        vec![first.clone(), inconsistent_size],
+        overlong_chain,
+        vec![first.clone(), record(name, 24, 17, 0)],
+        vec![first.clone(), last.clone(), last.clone()],
+        vec![record(b"OTHER.WIM;1", 24, 2048, 128), last.clone()],
+    ] {
+        let mut source = sparse_install_fixture(&files, 32);
+        source.set_len(33 * SECTOR as u64).unwrap();
+        assert_eq!(
+            install_extents(&mut source).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData,
+            "{files:?}"
+        );
+    }
+}
+
+#[test]
+fn windows_install_wim_extents_single_and_missing() {
+    for size in [0, 17] {
+        let mut source = sparse_install_fixture(&[record(b"INSTALL.WIM", 24, size, 0)], 32);
+        let found = install_extents(&mut source).unwrap().unwrap();
+        assert_eq!(found.size_bytes, u64::from(size));
+        assert_eq!(
+            found.extents,
+            [flintusk_image::find_windows_install_wim(&mut source)
+                .unwrap()
+                .unwrap()]
+        );
+    }
+    let mut source = sparse_install_fixture(&[record(b"INSTALL.WIM;2", 24, 17, 0)], 32);
+    assert_eq!(install_extents(&mut source).unwrap(), None);
+}
+
+#[test]
+fn windows_install_wim_multi_extent_across_directory_blocks() {
+    let name = b"INSTALL.WIM;1";
+    let mut bytes = windows_fixture(
+        &[record(b"SOURCES", 20, 4096, 2)],
+        &[record(name, 24, 2048, 128)],
+    );
+    both32(&mut bytes[16 * SECTOR + 80..16 * SECTOR + 88], 32);
+    let middle = record(name, 28, 2048, 128);
+    let last = record(name, 26, 19, 0);
+    bytes[21 * SECTOR..21 * SECTOR + middle.len()].copy_from_slice(&middle);
+    let offset = 21 * SECTOR + middle.len();
+    bytes[offset..offset + last.len()].copy_from_slice(&last);
+    let mut source = file(&bytes);
+    source.set_len(32 * SECTOR as u64).unwrap();
+    let found = install_extents(&mut source).unwrap().unwrap();
+    assert_eq!(found.size_bytes, 4096 + 19);
+    assert_eq!(
+        found
+            .extents
+            .iter()
+            .map(|entry| entry.offset_bytes / SECTOR as u64)
+            .collect::<Vec<_>>(),
+        [24, 28, 26]
+    );
+    source.set_len(31 * SECTOR as u64).unwrap();
+    assert_eq!(
+        install_extents(&mut source).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+}

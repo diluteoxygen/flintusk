@@ -165,6 +165,94 @@ pub fn find_windows_install_wim<R: Read + Seek>(source: &mut R) -> io::Result<Op
     find_iso_path(source, &["SOURCES"], "INSTALL.WIM")
 }
 
+/// File sections in directory-record order, with their exact combined byte length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsoFileExtents {
+    pub extents: Vec<IsoEntry>,
+    pub size_bytes: u64,
+}
+
+/// Find SOURCES/INSTALL.WIM (optionally suffixed with ;1), including multi-extent
+/// files. Requires consecutive sections with matching identifiers and flags,
+/// block-aligned non-final lengths and non-overlapping, in-volume extents.
+/// Returns None for a missing path and restores the source position on all results.
+pub fn find_windows_install_wim_extents<R: Read + Seek>(
+    source: &mut R,
+) -> io::Result<Option<IsoFileExtents>> {
+    let position = source.stream_position()?;
+    let result = (|| {
+        let (volume_size, root) = parse_volume(source)?;
+        let Some(directory) =
+            unique_entry(parse_directory(source, &root, volume_size)?, |entry| {
+                entry.name == "SOURCES"
+            })?
+        else {
+            return Ok(None);
+        };
+        let records = parse_directory_records(source, &directory, volume_size, true)?;
+        install_wim_extents(records, volume_size)
+    })();
+    source.seek(SeekFrom::Start(position))?;
+    result
+}
+
+fn install_wim_extents(
+    records: Vec<(IsoEntry, u8)>,
+    volume_size: u64,
+) -> io::Result<Option<IsoFileExtents>> {
+    let mut extents: Vec<IsoEntry> = Vec::new();
+    let mut size_bytes = 0u64;
+    let mut pending_flags = None;
+    for (entry, flags) in records {
+        let continued = flags & 0x80 != 0;
+        let matches = matches!(entry.name.as_str(), "INSTALL.WIM" | "INSTALL.WIM;1");
+        if let Some(expected_flags) = pending_flags {
+            if entry.name != extents[0].name
+                || flags & 0x7f != expected_flags
+                || entry.size_bytes == 0
+            {
+                return Err(invalid("mismatched ISO file section"));
+            }
+        } else if !matches {
+            if continued {
+                return Err(invalid("unsupported ISO directory record"));
+            }
+            continue;
+        } else if !extents.is_empty() {
+            return Err(invalid("ambiguous ISO path component"));
+        }
+        if entry.is_dir
+            || (continued && (entry.size_bytes == 0 || !entry.size_bytes.is_multiple_of(SECTOR)))
+        {
+            return Err(invalid("invalid ISO file section"));
+        }
+        size_bytes = size_bytes
+            .checked_add(entry.size_bytes)
+            .filter(|&size| size <= volume_size)
+            .ok_or_else(|| invalid("ISO file length exceeds volume"))?;
+        extents.push(entry);
+        pending_flags = continued.then_some(flags & 0x7f);
+    }
+    if pending_flags.is_some() {
+        return Err(invalid("incomplete ISO file section chain"));
+    }
+    if extents.is_empty() {
+        return Ok(None);
+    }
+    let mut by_offset: Vec<_> = extents.iter().collect();
+    by_offset.sort_unstable_by_key(|entry| entry.offset_bytes);
+    if by_offset
+        .windows(2)
+        .any(|pair| pair[0].offset_bytes + pair[0].size_bytes > pair[1].offset_bytes)
+    {
+        return Err(invalid("overlapping ISO file sections"));
+    }
+    Ok(Some(IsoFileExtents {
+        extents,
+        size_bytes,
+    }))
+}
+
 fn find_iso_path<R: Read + Seek>(
     source: &mut R,
     directories: &[&str],
@@ -294,7 +382,7 @@ fn both16(field: &[u8]) -> io::Result<u16> {
     Ok(little)
 }
 
-fn parse_record(record: &[u8], volume_size: u64) -> io::Result<IsoEntry> {
+fn parse_record(record: &[u8], volume_size: u64, allow_multi_extent: bool) -> io::Result<IsoEntry> {
     if record.len() < 34 || !record.len().is_multiple_of(2) {
         return Err(invalid("invalid ISO directory record length"));
     }
@@ -303,7 +391,10 @@ fn parse_record(record: &[u8], volume_size: u64) -> io::Result<IsoEntry> {
     if name_len == 0 || name_end + usize::from(name_len.is_multiple_of(2)) > record.len() {
         return Err(invalid("invalid ISO identifier length"));
     }
-    if record[25] & 0x80 != 0 || record[26] != 0 || record[27] != 0 || both16(&record[28..32])? != 1
+    if (!allow_multi_extent && record[25] & 0x80 != 0)
+        || record[26] != 0
+        || record[27] != 0
+        || both16(&record[28..32])? != 1
     {
         return Err(invalid("unsupported ISO directory record"));
     }
@@ -359,7 +450,7 @@ fn parse_volume<R: Read + Seek>(source: &mut R) -> io::Result<(u64, IsoEntry)> {
     if root[0] != 34 || root[32] != 1 || root[33] != 0 {
         return Err(invalid("invalid ISO root record"));
     }
-    let root = parse_record(root, volume_size)?;
+    let root = parse_record(root, volume_size, false)?;
     if !root.is_dir || root.size_bytes == 0 {
         return Err(invalid("invalid ISO root directory"));
     }
@@ -371,6 +462,20 @@ fn parse_directory<R: Read + Seek>(
     directory: &IsoEntry,
     volume_size: u64,
 ) -> io::Result<Vec<IsoEntry>> {
+    Ok(
+        parse_directory_records(source, directory, volume_size, false)?
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .collect(),
+    )
+}
+
+fn parse_directory_records<R: Read + Seek>(
+    source: &mut R,
+    directory: &IsoEntry,
+    volume_size: u64,
+    allow_multi_extent: bool,
+) -> io::Result<Vec<(IsoEntry, u8)>> {
     if !directory.is_dir || directory.size_bytes == 0 {
         return Err(invalid("invalid ISO directory"));
     }
@@ -403,12 +508,16 @@ fn parse_directory<R: Read + Seek>(
             let record = records
                 .get(..usize::from(length))
                 .ok_or_else(|| invalid("truncated ISO directory record"))?;
-            let entry = parse_record(record, volume_size)?;
+            let entry = parse_record(record, volume_size, allow_multi_extent)?;
             if !matches!(&record[33..33 + usize::from(record[32])], [0] | [1]) {
                 if entries.len() == MAX_DIRECTORY_ENTRIES {
                     return Err(invalid("ISO directory exceeds entry limit"));
                 }
-                entries.push(entry);
+                entries.push((entry, record[25]));
+            } else if record[25] & 0x80 != 0
+                || entries.last().is_some_and(|(_, flags)| flags & 0x80 != 0)
+            {
+                return Err(invalid("unsupported ISO directory record"));
             }
             records = &records[record.len()..];
         }
