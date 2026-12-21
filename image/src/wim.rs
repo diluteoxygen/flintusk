@@ -241,6 +241,44 @@ impl WimSplitPart {
         Ok(resources.into_iter())
     }
 
+    /// Visit stored resource bytes in destination order in chunks of at most 64 KiB.
+    /// Validate all placement and source ranges before visiting. Empty resources
+    /// yield no bytes. Chunks for each placement follow in byte order, and lookup
+    /// order is preserved. A read or visitor error stops traversal, possibly after
+    /// earlier visits. Restores the original stream position on success or error.
+    pub fn visit_resource_bytes<R: Read + Seek>(
+        &self,
+        source: &mut R,
+        mut visit: impl FnMut(&WimResourcePlacement, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let position = source.stream_position()?;
+        let result = (|| {
+            let resources = self.resources_in_destination_order()?;
+            let size = source.seek(SeekFrom::End(0))?;
+            for placement in &self.resources {
+                let resource = placement.resource;
+                validate_resource_range(resource.offset, resource.stored_size, size)?;
+            }
+            let mut buffer = [0; 64 * 1024];
+            for placement in resources {
+                let mut remaining = placement.resource.stored_size;
+                if remaining == 0 {
+                    continue;
+                }
+                source.seek(SeekFrom::Start(placement.resource.offset))?;
+                while remaining != 0 {
+                    let count = remaining.min(buffer.len() as u64) as usize;
+                    source.read_exact(&mut buffer[..count])?;
+                    visit(placement, &buffer[..count])?;
+                    remaining -= count as u64;
+                }
+            }
+            Ok(())
+        })();
+        source.seek(SeekFrom::Start(position))?;
+        result
+    }
+
     /// Return the Windows installation split filename for this part.
     pub fn install_filename(&self) -> io::Result<String> {
         if self.part_number == 0 || self.part_number > self.total_parts {
@@ -586,18 +624,23 @@ fn parse_resource(bytes: &[u8], size: u64) -> io::Result<WimResource> {
     let stored_size = packed_size & RESOURCE_SIZE_MASK;
     let offset = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
     let original_size = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
-    let end = offset
-        .checked_add(stored_size)
-        .ok_or_else(|| invalid("WIM resource range overflows"))?;
-    if end > size || (stored_size != 0 && offset < HEADER_SIZE as u64) {
-        return Err(invalid("WIM resource outside data area"));
-    }
+    validate_resource_range(offset, stored_size, size)?;
     Ok(WimResource {
         flags: (packed_size >> 56) as u8,
         stored_size,
         offset,
         original_size,
     })
+}
+
+fn validate_resource_range(offset: u64, stored_size: u64, size: u64) -> io::Result<()> {
+    let end = offset
+        .checked_add(stored_size)
+        .ok_or_else(|| invalid("WIM resource range overflows"))?;
+    if end > size || (stored_size != 0 && offset < HEADER_SIZE as u64) {
+        return Err(invalid("WIM resource outside data area"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -943,6 +986,132 @@ mod tests {
                 [0, 3, 2, 1, 4]
             );
         }
+    }
+
+    #[test]
+    fn split_resource_bytes_reordered_payloads() {
+        let mut file = split_fixture(&[(2, 10), (0, 20), (4, 30), (6, 40), (0, 0)]);
+        for integrity in [false, true] {
+            let parts = plan_wim_split_with_budget(&mut file, 1024, integrity).unwrap();
+            let part = &parts[0];
+            let lookup_order = part.resources.clone();
+            for placement in &part.resources {
+                file.seek(SeekFrom::Start(placement.resource.offset))
+                    .unwrap();
+                file.write_all(&vec![
+                    placement.lookup_index as u8;
+                    placement.resource.stored_size as usize
+                ])
+                .unwrap();
+            }
+            file.seek(SeekFrom::Start(17)).unwrap();
+            let mut visits = Vec::new();
+            part.visit_resource_bytes(&mut file, |placement, bytes| {
+                visits.push((placement.lookup_index, bytes.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                visits,
+                [
+                    (2, vec![2; 30]),
+                    (1, vec![1; 20]),
+                    (0, vec![0; 10]),
+                    (3, vec![3; 40])
+                ]
+            );
+            assert_eq!(part.resources, lookup_order);
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
+    fn split_resource_bytes_empty_payloads() {
+        for records in [&[][..], &[(0, 0), (2, 0)][..]] {
+            let mut file = split_fixture(records);
+            let parts = plan_wim_split(&mut file, 1024).unwrap();
+            parts[0]
+                .visit_resource_bytes(&mut file, |_, _| panic!("unexpected bytes"))
+                .unwrap();
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
+    fn split_resource_bytes_multiple_buffers() {
+        let expected: Vec<u8> = (0..200_003).map(|i| (i % 251) as u8).collect();
+        let mut file = split_fixture(&[(4, expected.len() as u64)]);
+        let parts = plan_wim_split(&mut file, 300_000).unwrap();
+        let placement = &parts[0].resources[0];
+        file.seek(SeekFrom::Start(placement.resource.offset))
+            .unwrap();
+        file.write_all(&expected).unwrap();
+        file.seek(SeekFrom::Start(17)).unwrap();
+        let mut actual = Vec::new();
+        let mut count = 0;
+        parts[0]
+            .visit_resource_bytes(&mut file, |resource, bytes| {
+                assert_eq!(resource, placement);
+                assert!(!bytes.is_empty());
+                assert!(bytes.len() <= 64 * 1024);
+                actual.extend_from_slice(bytes);
+                count += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(count > 1);
+        assert_eq!(actual, expected);
+        assert_eq!(file.stream_position().unwrap(), 17);
+    }
+
+    #[test]
+    fn split_resource_bytes_rejects_invalid_ranges_before_visiting() {
+        let mut file = split_fixture(&[(0, 10), (2, 20)]);
+        let parts = plan_wim_split(&mut file, 1024).unwrap();
+        let length = file.metadata().unwrap().len();
+        for offset in [207, length - 19, u64::MAX] {
+            let mut part = parts[0].clone();
+            part.resources[0].resource.offset = offset;
+            let result = part.visit_resource_bytes(&mut file, |_, _| panic!("unexpected bytes"));
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+        let mut part = parts[0].clone();
+        part.resources[0].destination_offset += 1;
+        let result = part.visit_resource_bytes(&mut file, |_, _| panic!("unexpected bytes"));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(file.stream_position().unwrap(), 17);
+        file.set_len(length - 1).unwrap();
+        let result = parts[0].visit_resource_bytes(&mut file, |_, _| panic!("unexpected bytes"));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(file.stream_position().unwrap(), 17);
+    }
+
+    #[test]
+    fn split_resource_bytes_restores_cursor_on_read_and_visitor_errors() {
+        let file = split_fixture(&[(0, 10), (2, 20)]);
+        let mut source = ShortRead {
+            readable_end: file.metadata().unwrap().len() - 1,
+            source: file,
+        };
+        let parts = plan_wim_split(&mut source, 1024).unwrap();
+        let part = &parts[0];
+        let mut count = 0;
+        let result = part.visit_resource_bytes(&mut source, |_, _| {
+            count += 1;
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(count, 1);
+        assert_eq!(source.stream_position().unwrap(), 17);
+        count = 0;
+        let result = part.visit_resource_bytes(&mut source, |_, _| {
+            count += 1;
+            Err(io::Error::other("visitor stopped"))
+        });
+        assert_eq!(result.unwrap_err().to_string(), "visitor stopped");
+        assert_eq!(count, 1);
+        assert_eq!(source.stream_position().unwrap(), 17);
     }
 
     #[test]
@@ -1388,12 +1557,12 @@ mod tests {
         }
     }
 
-    struct ShortDigestRead {
+    struct ShortRead {
         source: std::fs::File,
         readable_end: u64,
     }
 
-    impl Read for ShortDigestRead {
+    impl Read for ShortRead {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let remaining = self
                 .readable_end
@@ -1403,7 +1572,7 @@ mod tests {
         }
     }
 
-    impl Seek for ShortDigestRead {
+    impl Seek for ShortRead {
         fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
             self.source.seek(position)
         }
@@ -1413,7 +1582,7 @@ mod tests {
     fn rejects_truncated_integrity_digest_reads() {
         let bytes = integrity_fixture(52, 2, 960, 52);
         for (readable_end, expected_count) in [(2159, 0), (2179, 1)] {
-            let mut source = ShortDigestRead {
+            let mut source = ShortRead {
                 source: fixture(&bytes, bytes.len() as u64),
                 readable_end,
             };
