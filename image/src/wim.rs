@@ -279,7 +279,36 @@ impl WimSplitPart {
         result
     }
 
+    fn validate_lookup_destination(&self) -> io::Result<()> {
+        let resources = self.resources_in_destination_order()?;
+        let lookup_size = (resources.len() as u64)
+            .checked_mul(LOOKUP_RECORD_SIZE as u64)
+            .ok_or_else(|| invalid("WIM lookup table size overflows"))?;
+        if self.lookup_table.stored_size != lookup_size
+            || self.lookup_table.original_size != lookup_size
+            || (lookup_size == 0 && self.lookup_table != EMPTY_RESOURCE)
+        {
+            return Err(invalid("inconsistent WIM lookup table size"));
+        }
+        let end = integrity_coverage(self.lookup_table)?.end;
+        let expected_end = if self.xml != EMPTY_RESOURCE {
+            self.xml.offset
+        } else if self.integrity != EMPTY_RESOURCE {
+            self.integrity.offset
+        } else {
+            self.size_bytes
+        };
+        if end != expected_end
+            || end > self.size_bytes
+            || (self.integrity != EMPTY_RESOURCE && end > self.integrity.offset)
+        {
+            return Err(invalid("invalid WIM lookup table placement"));
+        }
+        Ok(())
+    }
+
     /// Visit the original 50-byte lookup records in planned lookup order.
+    /// Validate the destination layout before visiting any records.
     /// Check each source index and resource descriptor before visiting its record.
     /// Reference counts and digest bytes are preserved verbatim. A read or visitor
     /// error stops traversal, possibly after earlier visits. Restores the original
@@ -291,6 +320,7 @@ impl WimSplitPart {
     ) -> io::Result<()> {
         let position = source.stream_position()?;
         let result = (|| {
+            self.validate_lookup_destination()?;
             let header = parse_header(source)?;
             let count = lookup_record_count(&header)?;
             let size = source.seek(SeekFrom::End(0))?;
@@ -341,16 +371,7 @@ impl WimSplitPart {
             if relocated == EMPTY_RESOURCE {
                 return Ok(());
             }
-            let resources = self.resources_in_destination_order()?;
-            let lookup_size = (resources.len() as u64)
-                .checked_mul(LOOKUP_RECORD_SIZE as u64)
-                .ok_or_else(|| invalid("WIM lookup table size overflows"))?;
-            if self.lookup_table.stored_size != lookup_size
-                || (lookup_size == 0 && self.lookup_table != EMPTY_RESOURCE)
-            {
-                return Err(invalid("inconsistent WIM lookup table size"));
-            }
-            let xml_start = integrity_coverage(self.lookup_table)?.end;
+            self.validate_lookup_destination()?;
             let xml_end = self
                 .xml
                 .offset
@@ -361,8 +382,7 @@ impl WimSplitPart {
             } else {
                 self.integrity.offset
             };
-            if self.xml.offset != xml_start || xml_end != expected_end || xml_end > self.size_bytes
-            {
+            if xml_end != expected_end || xml_end > self.size_bytes {
                 return Err(invalid("invalid WIM XML placement"));
             }
             source.seek(SeekFrom::Start(xml.offset))?;
@@ -1136,11 +1156,137 @@ mod tests {
     #[test]
     fn split_lookup_records_empty_part() {
         let mut file = split_fixture(&[]);
-        let parts = plan_wim_split(&mut file, 1024).unwrap();
-        parts[0]
-            .visit_lookup_records(&mut file, |_, _| panic!("unexpected record"))
-            .unwrap();
-        assert_eq!(file.stream_position().unwrap(), 17);
+        for integrity in [false, true] {
+            let part = plan_wim_split_with_budget(&mut file, 1024, integrity)
+                .unwrap()
+                .remove(0);
+            part.visit_lookup_records(&mut file, |_, _| panic!("unexpected record"))
+                .unwrap();
+            assert_eq!(file.stream_position().unwrap(), 17);
+            let mut malformed = part;
+            malformed.lookup_table.offset = 208;
+            assert_eq!(
+                malformed
+                    .visit_lookup_records(&mut file, |_, _| panic!("unexpected record"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
+    fn split_lookup_records_rejects_destination_layout() {
+        for integrity in [false, true] {
+            for mut file in [split_fixture(&[(0, 40), (0, 40)]), xml_fixture(&[42; 8])] {
+                let part = plan_wim_split_with_budget(&mut file, 1024, integrity)
+                    .unwrap()
+                    .remove(0);
+                for table in [
+                    WimResource {
+                        offset: part.lookup_table.offset - 1,
+                        ..part.lookup_table
+                    },
+                    WimResource {
+                        stored_size: 50,
+                        original_size: 50,
+                        ..part.lookup_table
+                    },
+                    WimResource {
+                        stored_size: 150,
+                        original_size: 150,
+                        ..part.lookup_table
+                    },
+                    WimResource {
+                        original_size: 50,
+                        ..part.lookup_table
+                    },
+                    WimResource {
+                        offset: part.lookup_table.offset + 1,
+                        ..part.lookup_table
+                    },
+                    EMPTY_RESOURCE,
+                ] {
+                    let malformed = WimSplitPart {
+                        lookup_table: table,
+                        ..part.clone()
+                    };
+                    assert_eq!(
+                        malformed
+                            .visit_lookup_records(&mut file, |_, _| panic!("unexpected record"))
+                            .unwrap_err()
+                            .kind(),
+                        io::ErrorKind::InvalidData
+                    );
+                    assert_eq!(file.stream_position().unwrap(), 17);
+                }
+                let mut malformed = part.clone();
+                malformed.resources[1].destination_offset -= 1;
+                assert_eq!(
+                    malformed
+                        .visit_lookup_records(&mut file, |_, _| panic!("unexpected record"))
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(file.stream_position().unwrap(), 17);
+
+                if integrity && part.xml != EMPTY_RESOURCE {
+                    let mut malformed = part.clone();
+                    malformed.integrity.offset = part.xml.offset - 1;
+                    assert_eq!(
+                        malformed
+                            .visit_lookup_records(&mut file, |_, _| panic!("unexpected record"))
+                            .unwrap_err()
+                            .kind(),
+                        io::ErrorKind::InvalidData
+                    );
+                    assert_eq!(file.stream_position().unwrap(), 17);
+                }
+
+                let mut malformed = part;
+                if malformed.xml != EMPTY_RESOURCE {
+                    malformed.xml.offset -= 1;
+                } else if integrity {
+                    malformed.integrity.offset -= 1;
+                } else {
+                    malformed.size_bytes -= 1;
+                }
+                assert_eq!(
+                    malformed
+                        .visit_lookup_records(&mut file, |_, _| panic!("unexpected record"))
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(file.stream_position().unwrap(), 17);
+            }
+        }
+    }
+
+    #[test]
+    fn split_lookup_records_rejects_destination_overflow() {
+        for integrity in [false, true] {
+            let mut file = split_fixture(&[(0, 10), (0, 20)]);
+            let mut part = plan_wim_split_with_budget(&mut file, 1024, integrity)
+                .unwrap()
+                .remove(0);
+            part.resources[1].resource.stored_size =
+                u64::MAX - part.resources[1].destination_offset;
+            part.lookup_table.offset = u64::MAX;
+            part.size_bytes = u64::MAX;
+            if integrity {
+                part.integrity.offset = u64::MAX;
+            }
+            assert_eq!(
+                part.visit_lookup_records(&mut file, |_, _| panic!("unexpected record"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
     }
 
     #[test]
@@ -1393,6 +1539,9 @@ mod tests {
                 .remove(0);
             assert_eq!(part.lookup_table, EMPTY_RESOURCE);
             assert_eq!(part.xml.offset, 208);
+            part.visit_lookup_records(&mut file, |_, _| panic!("unexpected record"))
+                .unwrap();
+            assert_eq!(file.stream_position().unwrap(), 17);
             let mut actual = Vec::new();
             part.visit_xml_bytes(&mut file, |bytes| {
                 actual.extend_from_slice(bytes);
