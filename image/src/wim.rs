@@ -4,6 +4,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 const HEADER_SIZE: usize = 208;
 const LOOKUP_RECORD_SIZE: usize = 50;
 const MAX_SPLIT_PLACEMENTS: u64 = 1_000_000;
+const HEADER_FLAG_SPANNED: u32 = 0x08;
 const RESOURCE_METADATA: u8 = 0x02;
 const RESOURCE_COMPRESSED: u8 = 0x04;
 const RESOURCE_SIZE_MASK: u64 = (1 << 56) - 1;
@@ -72,6 +73,7 @@ pub struct WimResourcePlacement {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WimSplitPart {
+    pub flags: u32,
     pub size_bytes: u64,
     pub resources: Vec<WimResourcePlacement>,
     pub lookup_table: WimResource,
@@ -97,7 +99,8 @@ struct PartPlacement {
 /// Each lookup record will use the containing part number. XML retains its
 /// source encoding. A single-part plan retains the relocated boot metadata
 /// descriptor and index. Multipart plans clear both header fields while
-/// retaining the image metadata records in part one.
+/// retaining the image metadata records in part one. Multipart headers set
+/// the spanned flag; single-part headers retain the source flags.
 /// Part numbers are implicit (one-based), and lookup indices are zero-based.
 /// Restores the original stream position on success or error.
 pub fn plan_wim_split<R: Read + Seek>(
@@ -169,10 +172,10 @@ fn plan_split<R: Read + Seek>(source: &mut R, limit: u64) -> io::Result<Vec<WimS
             return Err(invalid("WIM boot metadata has no matching lookup record"));
         }
     }
-    let retain_boot = parts.len() == 1;
+    let single_part = parts.len() == 1;
     parts
         .into_iter()
-        .map(|part| layout_part(&header, part.resources, part.size_bytes, retain_boot, limit))
+        .map(|part| layout_part(&header, part.resources, part.size_bytes, single_part, limit))
         .collect()
 }
 
@@ -180,7 +183,7 @@ fn layout_part(
     header: &WimHeader,
     mut resources: Vec<WimResourcePlacement>,
     budget: u64,
-    retain_boot: bool,
+    single_part: bool,
     limit: u64,
 ) -> io::Result<WimSplitPart> {
     let mut offset = HEADER_SIZE as u64;
@@ -195,7 +198,7 @@ fn layout_part(
     for placement in &mut resources {
         let relocated = place(placement.resource)?;
         placement.destination_offset = relocated.offset;
-        if retain_boot
+        if single_part
             && placement.resource.stored_size != 0
             && placement.resource == header.boot_metadata
             && boot_metadata == EMPTY_RESOURCE
@@ -228,12 +231,17 @@ fn layout_part(
         ));
     }
     Ok(WimSplitPart {
+        flags: if single_part {
+            header.flags
+        } else {
+            header.flags | HEADER_FLAG_SPANNED
+        },
         size_bytes: offset,
         resources,
         lookup_table,
         xml,
         boot_metadata,
-        boot_index: if retain_boot { header.boot_index } else { 0 },
+        boot_index: if single_part { header.boot_index } else { 0 },
         integrity: EMPTY_RESOURCE,
     })
 }
@@ -506,6 +514,24 @@ mod tests {
             parts.iter().map(|p| p.size_bytes).collect::<Vec<_>>(),
             [278, 274]
         );
+    }
+
+    #[test]
+    fn split_plans_header_flags_for_every_part() {
+        for (source_flags, split_flags) in [(0x80u32, 0x88), (0x0004_0082, 0x0004_008a)] {
+            let mut file = split_fixture(&[(2, 10), (0, 20), (0, 30)]);
+            file.seek(SeekFrom::Start(16)).unwrap();
+            file.write_all(&source_flags.to_le_bytes()).unwrap();
+            let parts = plan_wim_split(&mut file, 418).unwrap();
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].flags, source_flags);
+
+            let parts = plan_wim_split(&mut file, 288).unwrap();
+            assert_eq!(parts.len(), 3);
+            for part in &parts {
+                assert_eq!(part.flags, split_flags);
+            }
+        }
     }
 
     #[test]
