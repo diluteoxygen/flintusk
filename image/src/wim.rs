@@ -4,6 +4,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 const HEADER_SIZE: usize = 208;
 const LOOKUP_RECORD_SIZE: usize = 50;
 const MAX_SPLIT_PLACEMENTS: u64 = 1_000_000;
+const INTEGRITY_CHUNK_SIZE: u32 = 10 * 1024 * 1024;
 const HEADER_FLAG_SPANNED: u32 = 0x08;
 const RESOURCE_METADATA: u8 = 0x02;
 const RESOURCE_COMPRESSED: u8 = 0x04;
@@ -153,7 +154,7 @@ pub struct WimSplitPart {
 }
 
 struct PartPlacement {
-    size_bytes: u64,
+    covered_bytes: u64,
     resources: Vec<WimResourcePlacement>,
 }
 
@@ -180,13 +181,37 @@ pub fn plan_wim_split<R: Read + Seek>(
     source: &mut R,
     part_size_limit: u64,
 ) -> io::Result<Vec<WimSplitPart>> {
+    plan_wim_split_with_budget(source, part_size_limit, false)
+}
+
+/// Plan a split with a new integrity table after each part’s XML, using
+/// 10 MiB chunks covering the bytes from the header end through the lookup
+/// table end. Includes the table in each part’s size limit and layout.
+/// Source integrity tables are structurally validated. No digests are generated.
+/// Restores the original stream position on success or error.
+pub fn plan_wim_split_with_integrity<R: Read + Seek>(
+    source: &mut R,
+    part_size_limit: u64,
+) -> io::Result<Vec<WimSplitPart>> {
+    plan_wim_split_with_budget(source, part_size_limit, true)
+}
+
+fn plan_wim_split_with_budget<R: Read + Seek>(
+    source: &mut R,
+    part_size_limit: u64,
+    integrity: bool,
+) -> io::Result<Vec<WimSplitPart>> {
     let position = source.stream_position()?;
-    let result = plan_split(source, part_size_limit);
+    let result = plan_split(source, part_size_limit, integrity);
     source.seek(SeekFrom::Start(position))?;
     result
 }
 
-fn plan_split<R: Read + Seek>(source: &mut R, limit: u64) -> io::Result<Vec<WimSplitPart>> {
+fn plan_split<R: Read + Seek>(
+    source: &mut R,
+    limit: u64,
+    integrity: bool,
+) -> io::Result<Vec<WimSplitPart>> {
     let header = parse_header(source)?;
     validate_integrity(source, &header)?;
     if header.lookup_table.stored_size / LOOKUP_RECORD_SIZE as u64 > MAX_SPLIT_PLACEMENTS {
@@ -195,11 +220,22 @@ fn plan_split<R: Read + Seek>(source: &mut R, limit: u64) -> io::Result<Vec<WimS
     let overhead = (HEADER_SIZE as u64)
         .checked_add(header.xml.stored_size)
         .ok_or_else(|| invalid("WIM part overhead overflows"))?;
-    if overhead > limit {
+    let part_size = |covered: u64| -> io::Result<u64> {
+        let table_size = if integrity {
+            u64::from(integrity_table_size(covered, INTEGRITY_CHUNK_SIZE)?)
+        } else {
+            0
+        };
+        overhead
+            .checked_add(covered)
+            .and_then(|size| size.checked_add(table_size))
+            .ok_or_else(|| invalid("WIM part size overflows"))
+    };
+    if part_size(0)? > limit {
         return Err(invalid("WIM part overhead exceeds size limit"));
     }
     let empty_part = || PartPlacement {
-        size_bytes: overhead,
+        covered_bytes: 0,
         resources: Vec::new(),
     };
     let mut parts = vec![empty_part()];
@@ -235,10 +271,11 @@ fn plan_split<R: Read + Seek>(source: &mut R, limit: u64) -> io::Result<Vec<WimS
             .stored_size
             .checked_add(LOOKUP_RECORD_SIZE as u64)
             .ok_or_else(|| invalid("WIM resource placement size overflows"))?;
-        if cost > limit - overhead {
+        if part_size(cost)? > limit {
             return Err(invalid("WIM resource exceeds part size limit"));
         }
-        if cost > limit - parts.last().unwrap().size_bytes {
+        let candidate = parts.last().unwrap().covered_bytes.checked_add(cost);
+        if !candidate.is_some_and(|covered| part_size(covered).is_ok_and(|size| size <= limit)) {
             if placement.resource.flags & RESOURCE_METADATA != 0 {
                 return Err(invalid("WIM metadata exceeds first part size limit"));
             }
@@ -248,8 +285,8 @@ fn plan_split<R: Read + Seek>(source: &mut R, limit: u64) -> io::Result<Vec<WimS
             parts.push(empty_part());
         }
         let part = parts.last_mut().unwrap();
-        part.size_bytes = part
-            .size_bytes
+        part.covered_bytes = part
+            .covered_bytes
             .checked_add(cost)
             .ok_or_else(|| invalid("WIM part size overflows"))?;
         part.resources.push(placement);
@@ -257,7 +294,16 @@ fn plan_split<R: Read + Seek>(source: &mut R, limit: u64) -> io::Result<Vec<WimS
     let single_part = parts.len() == 1;
     parts
         .into_iter()
-        .map(|part| layout_part(&header, part.resources, part.size_bytes, single_part, limit))
+        .map(|part| {
+            layout_part(
+                &header,
+                part.resources,
+                part_size(part.covered_bytes)?,
+                single_part,
+                limit,
+                integrity,
+            )
+        })
         .collect()
 }
 
@@ -267,6 +313,7 @@ fn layout_part(
     budget: u64,
     single_part: bool,
     limit: u64,
+    integrity: bool,
 ) -> io::Result<WimSplitPart> {
     let mut offset = HEADER_SIZE as u64;
     let mut boot_metadata = EMPTY_RESOURCE;
@@ -311,6 +358,22 @@ fn layout_part(
     } else {
         place(header.xml)?
     };
+    let integrity = if integrity {
+        let covered = if lookup_table == EMPTY_RESOURCE {
+            0
+        } else {
+            lookup_table.offset + lookup_table.stored_size - HEADER_SIZE as u64
+        };
+        let size = u64::from(integrity_table_size(covered, INTEGRITY_CHUNK_SIZE)?);
+        place(WimResource {
+            flags: 0,
+            stored_size: size,
+            offset: 0,
+            original_size: size,
+        })?
+    } else {
+        EMPTY_RESOURCE
+    };
     if offset != budget || offset > limit {
         return Err(invalid(
             "WIM part layout exceeds or differs from placement budget",
@@ -328,7 +391,7 @@ fn layout_part(
         xml,
         boot_metadata,
         boot_index: if single_part { header.boot_index } else { 0 },
-        integrity: EMPTY_RESOURCE,
+        integrity,
     })
 }
 
@@ -1148,6 +1211,118 @@ mod tests {
     }
 
     #[test]
+    fn split_integrity_budget_exact_fit_and_repartition() {
+        let mut absent = lookup_fixture();
+        absent[96..148].fill(0);
+        let mut intact = integrity_fixture(32, 1, 1920, 32);
+        intact[96..124].fill(0);
+        for bytes in [&absent, &intact] {
+            let mut file = fixture(bytes, bytes.len() as u64);
+            for (limit, sizes) in [
+                (368, vec![368]),
+                (367, vec![310, 306]),
+                (310, vec![310, 306]),
+            ] {
+                let parts = plan_wim_split_with_integrity(&mut file, limit).unwrap();
+                assert_eq!(
+                    parts.iter().map(|p| p.size_bytes).collect::<Vec<_>>(),
+                    sizes
+                );
+                for part in parts {
+                    assert!(part.size_bytes <= limit);
+                    assert_eq!(
+                        part.integrity,
+                        WimResource {
+                            flags: 0,
+                            stored_size: 32,
+                            original_size: 32,
+                            offset: part.xml.offset + part.xml.stored_size,
+                        }
+                    );
+                    assert_eq!(part.integrity.offset + 32, part.size_bytes);
+                }
+                assert_eq!(file.stream_position().unwrap(), 17);
+            }
+            assert_eq!(
+                plan_wim_split_with_integrity(&mut file, 309)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(file.stream_position().unwrap(), 17);
+            file.rewind().unwrap();
+            let mut actual = Vec::new();
+            file.read_to_end(&mut actual).unwrap();
+            assert_eq!(&actual, bytes);
+        }
+    }
+
+    #[test]
+    fn split_integrity_budget_chunk_boundaries() {
+        let chunk = 10 * 1024 * 1024u64;
+        for (covered, integrity_size) in [
+            (chunk - 1, 32),
+            (chunk, 32),
+            (chunk + 1, 52),
+            (2 * chunk, 52),
+            (2 * chunk + 1, 72),
+        ] {
+            let mut file = split_fixture(&[(0, covered - 101), (0, 1)]);
+            // XML follows lookup and must not add to digest coverage.
+            let mut xml = [0; 24];
+            resource(&mut xml, 0, 2, 8, 308, 8);
+            file.seek(SeekFrom::Start(72)).unwrap();
+            file.write_all(&xml).unwrap();
+            file.seek(SeekFrom::Start(17)).unwrap();
+            let limit = 208 + covered + 8 + integrity_size;
+            let parts = plan_wim_split_with_integrity(&mut file, limit).unwrap();
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].size_bytes, limit);
+            assert_eq!(parts[0].integrity.stored_size, integrity_size);
+            assert_eq!(parts[0].integrity.offset, 208 + covered + 8);
+            assert_eq!(
+                parts[0].lookup_table.offset + parts[0].lookup_table.stored_size,
+                208 + covered
+            );
+            let parts = plan_wim_split_with_integrity(&mut file, limit - 1).unwrap();
+            assert_eq!(parts.len(), 2);
+            assert!(parts.iter().all(|p| p.size_bytes < limit));
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
+    fn split_integrity_budget_empty_and_impossible_caps() {
+        let mut file = split_fixture(&[]);
+        let parts = plan_wim_split_with_integrity(&mut file, 220).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].size_bytes, 220);
+        assert_eq!(
+            parts[0].integrity,
+            WimResource {
+                flags: 0,
+                stored_size: 12,
+                original_size: 12,
+                offset: 208
+            }
+        );
+        for (records, limit) in [
+            (&[][..], 219),
+            (&[(0, 10)][..], 299),
+            (&[(2, 10), (2, 10)][..], 359),
+        ] {
+            let mut file = split_fixture(records);
+            assert_eq!(
+                plan_wim_split_with_integrity(&mut file, limit)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
     fn split_layout_absent_metadata_and_empty_part() {
         let mut file = split_fixture(&[]);
         let parts = plan_wim_split(&mut file, 208).unwrap();
@@ -1182,10 +1357,10 @@ mod tests {
             },
             destination_offset: 0,
         }];
-        assert!(layout_part(&header, resources.clone(), u64::MAX, true, u64::MAX).is_err());
+        assert!(layout_part(&header, resources.clone(), u64::MAX, true, u64::MAX, false).is_err());
         resources[0].resource.stored_size = 1;
-        assert!(layout_part(&header, resources.clone(), 258, true, 259).is_err());
-        assert!(layout_part(&header, resources, 259, true, 258).is_err());
+        assert!(layout_part(&header, resources.clone(), 258, true, 259, false).is_err());
+        assert!(layout_part(&header, resources, 259, true, 258, false).is_err());
     }
 
     #[test]
