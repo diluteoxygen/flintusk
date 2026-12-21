@@ -1769,3 +1769,71 @@ fn rejects_missing_or_malformed_uefi_x64_paths_without_writes() {
         assert_extraction_bounds(&mut file, capacity);
     }
 }
+
+#[test]
+fn propagates_uefi_x64_loader_read_failure() {
+    use flintusk_image::{extract_uefi_x64_to_fat32, find_uefi_x64, format_fat32};
+    use std::io::{self, Read, Seek, SeekFrom, Write};
+
+    struct FailingSource {
+        file: std::fs::File,
+        fail_at: u64,
+    }
+
+    impl Read for FailingSource {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let position = self.file.stream_position()?;
+            if position >= self.fail_at {
+                return Err(io::Error::other("injected loader read failure"));
+            }
+            let len = (self.fail_at - position).min(buffer.len() as u64) as usize;
+            self.file.read(&mut buffer[..len])
+        }
+    }
+
+    impl Seek for FailingSource {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.file.seek(position)
+        }
+    }
+
+    let copied = 64 * 1024;
+    let payload: Vec<u8> = (0..copied + 513).map(|i| (i % 251) as u8).collect();
+    let mut source = FailingSource {
+        file: tempfile::tempfile().unwrap(),
+        fail_at: 21 * 2048 + copied as u64,
+    };
+    source.file.write_all(&uefi_iso_fixture(&payload)).unwrap();
+    source.seek(SeekFrom::Start(123)).unwrap();
+    let entry = find_uefi_x64(&mut source).unwrap().unwrap();
+    assert_eq!(entry.offset_bytes + copied as u64, source.fail_at);
+    assert_eq!(entry.size_bytes, payload.len() as u64);
+    assert_eq!(source.stream_position().unwrap(), 123);
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let mut file = fixture(capacity + 2 * SECTOR);
+    format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let before = read_at(&mut file, SECTOR, capacity as usize);
+
+    let error = extract_uefi_x64_to_fat32(&mut source, &file, SECTOR, capacity).unwrap_err();
+    let after = read_at(&mut file, SECTOR, capacity as usize);
+    let mut changed: Vec<std::ops::Range<usize>> = Vec::new();
+    for (sector, (old, new)) in before
+        .chunks_exact(512)
+        .zip(after.chunks_exact(512))
+        .enumerate()
+    {
+        if old != new {
+            match changed.last_mut() {
+                Some(range) if range.end == sector => range.end += 1,
+                _ => changed.push(sector..sector + 1),
+            }
+        }
+    }
+    eprintln!("changed partition-relative sector ranges: {changed:?}");
+
+    assert_eq!(error.kind(), ErrorKind::Other);
+    assert_eq!(error.to_string(), "injected loader read failure");
+    assert_eq!(source.stream_position().unwrap(), 123);
+    assert_extraction_bounds(&mut file, capacity);
+}
