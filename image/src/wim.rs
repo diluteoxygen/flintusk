@@ -445,6 +445,111 @@ mod tests {
     }
 
     #[test]
+    fn split_multi_image_permuted_lookup_order() {
+        // Descriptors and expected placements from a two-image LZX WIM split
+        // with wimlib 1.14.4. Resource 3 is shared by both images.
+        let descriptors = [
+            (6, 240, 1_040_876, 512),
+            (6, 232, 1_732_768, 512),
+            (0, 240_000, 208, 240_000),
+            (0, 350_000, 240_208, 350_000),
+            (4, 450_668, 590_208, 650_000),
+            (0, 240_000, 1_042_098, 240_000),
+            (4, 450_670, 1_282_098, 650_000),
+        ];
+        let table_offset = 1_733_000;
+        for (permutation, metadata_order) in [
+            ([0, 1, 6, 5, 4, 3, 2], [0, 1]),
+            ([4, 0, 6, 2, 1, 5, 3], [0, 1]),
+            ([1, 6, 5, 4, 3, 2, 0], [1, 0]),
+        ] {
+            let mut bytes = vec![0x5a; 1_734_828];
+            bytes[..208].copy_from_slice(&header());
+            bytes[96..148].fill(0);
+            resource(&mut bytes, 48, 2, 350, table_offset as u64, 350);
+            resource(&mut bytes, 72, 2, 1478, 1_733_350, 1478);
+            for (index, &id) in permutation.iter().enumerate() {
+                let at = table_offset + index * 50;
+                let (flags, stored, offset, original) = descriptors[id];
+                resource(&mut bytes, at, flags, stored, offset, original);
+                bytes[at + 24..at + 26].copy_from_slice(&1u16.to_le_bytes());
+                let references = if id == 3 { 2u32 } else { 1 };
+                bytes[at + 26..at + 30].copy_from_slice(&references.to_le_bytes());
+                bytes[at + 30..at + 50].fill(id as u8);
+            }
+            let mut file = fixture(&bytes, bytes.len() as u64);
+            for (limit, metadata_offset, first_files, second_files) in [
+                (
+                    10 * 1024 * 1024,
+                    1_731_546,
+                    &[
+                        (4, 208),
+                        (6, 450_876),
+                        (2, 901_546),
+                        (3, 1_141_546),
+                        (5, 1_491_546),
+                    ][..],
+                    &[][..],
+                ),
+                (
+                    1024 * 1024,
+                    1_040_876,
+                    &[(4, 208), (2, 450_876), (3, 690_876)][..],
+                    &[(6, 208), (5, 450_878)][..],
+                ),
+                (
+                    1536 * 1024,
+                    1_280_876,
+                    &[(4, 208), (2, 450_876), (3, 690_876), (5, 1_040_876)][..],
+                    &[(6, 208)][..],
+                ),
+            ] {
+                let first_metadata = metadata_order[0];
+                let expected_first = [
+                    (first_metadata, metadata_offset),
+                    (
+                        metadata_order[1],
+                        metadata_offset + descriptors[first_metadata].1,
+                    ),
+                ]
+                .into_iter()
+                .chain(first_files.iter().copied())
+                .collect::<Vec<_>>();
+                let parts = plan_wim_split(&mut file, limit).unwrap();
+                assert_eq!(file.stream_position().unwrap(), 17);
+                assert_eq!(parts.len(), if second_files.is_empty() { 1 } else { 2 });
+                for (part, expected) in parts.iter().zip([expected_first.as_slice(), second_files])
+                {
+                    let expected = expected
+                        .iter()
+                        .map(|&(id, destination_offset)| {
+                            let (flags, stored_size, offset, original_size) = descriptors[id];
+                            WimResourcePlacement {
+                                lookup_index: permutation
+                                    .iter()
+                                    .position(|&entry| entry == id)
+                                    .unwrap() as u64,
+                                resource: WimResource {
+                                    flags,
+                                    stored_size,
+                                    offset,
+                                    original_size,
+                                },
+                                destination_offset,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(part.resources, expected);
+                }
+            }
+            file.seek(SeekFrom::Start(0)).unwrap();
+            let mut after = Vec::new();
+            file.read_to_end(&mut after).unwrap();
+            assert!(after == bytes);
+        }
+    }
+
+    #[test]
     fn split_exact_fit_and_one_byte_overflow() {
         let mut file = split_fixture(&[(0, 20), (2, 10)]);
         let parts = plan_wim_split(&mut file, 338).unwrap();
