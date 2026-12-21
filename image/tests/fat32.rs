@@ -2047,9 +2047,7 @@ fn rejects_empty_uefi_x64_loader_without_writes() {
 
 #[test]
 fn propagates_uefi_x64_loader_read_failure() {
-    use flintusk_image::{
-        extract_iso_file_to_fat32_directory, extract_uefi_x64_to_fat32, find_uefi_x64, format_fat32,
-    };
+    use flintusk_image::{extract_uefi_x64_to_fat32, find_uefi_x64, format_fat32};
     use std::io::{self, Read, Seek, SeekFrom, Write};
 
     struct FailingSource {
@@ -2142,21 +2140,14 @@ fn propagates_uefi_x64_loader_read_failure() {
     assert_extraction_bounds(&mut file, capacity);
 
     let replacement = vec![0x42; 123];
-    let (mut retry, entry) = extraction_source(&replacement);
+    let mut retry = tempfile::tempfile().unwrap();
+    retry.write_all(&uefi_iso_fixture(&replacement)).unwrap();
+    retry.seek(SeekFrom::Start(123)).unwrap();
     let ancestors = read_at(&mut file, root, 1024);
     let mut expected_boot = read_at(&mut file, root + 2 * SECTOR, 512);
     let data = root + 3 * SECTOR;
     assert_eq!(read_at(&mut file, data, copied), payload[..copied]);
-    extract_iso_file_to_fat32_directory(
-        &mut retry,
-        &entry,
-        &file,
-        SECTOR,
-        capacity,
-        4,
-        "BOOTX64.EFI",
-    )
-    .unwrap();
+    extract_uefi_x64_to_fat32(&mut retry, &file, SECTOR, capacity).unwrap();
     assert_eq!(retry.stream_position().unwrap(), 123);
     let record = &mut expected_boot[64..96];
     record[..11].copy_from_slice(b"BOOTX64 EFI");
@@ -2191,4 +2182,91 @@ fn propagates_uefi_x64_loader_read_failure() {
         assert_eq!(read_at(&mut file, position, 512), expected_info);
     }
     assert_extraction_bounds(&mut file, capacity);
+}
+
+#[test]
+fn rejects_invalid_existing_uefi_directories_without_writes() {
+    use flintusk_image::{create_fat32_directory, extract_uefi_x64_to_fat32, format_fat32};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let capacity = MIN_SECTORS * SECTOR;
+    for (parent, name, replacement) in [
+        (2, "OTHER", b"EFI        ".as_slice()),
+        (3, "OTHER", b"BOOT       ".as_slice()),
+        (4, "", b"BAD        ".as_slice()),
+    ] {
+        let mut file = fixture(capacity + 2 * SECTOR);
+        let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+        let root = SECTOR + u64::from(layout.first_data_sector) * SECTOR;
+        let efi = create_fat32_directory(&file, SECTOR, capacity, 2, "EFI").unwrap();
+        let boot = create_fat32_directory(&file, SECTOR, capacity, efi, "BOOT").unwrap();
+        let position = if parent == boot {
+            root + 2 * SECTOR
+        } else {
+            create_fat32_directory(&file, SECTOR, capacity, parent, name).unwrap();
+            if parent == 2 {
+                root + 32
+            } else {
+                root + SECTOR + 96
+            }
+        };
+        file.seek(SeekFrom::Start(position)).unwrap();
+        file.write_all(replacement).unwrap();
+        let original = read_at(&mut file, 0, (capacity + 2 * SECTOR) as usize);
+
+        let mut source = tempfile::tempfile().unwrap();
+        source.write_all(&uefi_iso_fixture(b"loader")).unwrap();
+        source.seek(SeekFrom::Start(123)).unwrap();
+        assert!(extract_uefi_x64_to_fat32(&mut source, &file, SECTOR, capacity).is_err());
+        assert_eq!(source.stream_position().unwrap(), 123);
+        assert!(read_at(&mut file, 0, original.len()) == original);
+        assert_extraction_bounds(&mut file, capacity);
+    }
+}
+
+#[test]
+fn extracts_uefi_loader_with_exact_remaining_capacity_and_existing_directories() {
+    use flintusk_image::{
+        allocate_fat32, create_fat32_directory, extract_uefi_x64_to_fat32, format_fat32,
+    };
+    use std::io::{Seek, SeekFrom, Write};
+
+    for boot_exists in [false, true] {
+        let capacity = MIN_SECTORS * SECTOR;
+        let mut file = fixture(capacity + 2 * SECTOR);
+        let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+        let efi = create_fat32_directory(&file, SECTOR, capacity, 2, "EFI").unwrap();
+        if boot_exists {
+            create_fat32_directory(&file, SECTOR, capacity, efi, "BOOT").unwrap();
+        }
+        allocate_fat32(
+            &file,
+            SECTOR,
+            capacity,
+            u64::from(layout.cluster_count - 4) * SECTOR,
+        )
+        .unwrap();
+        let mut source = tempfile::tempfile().unwrap();
+        source.write_all(&uefi_iso_fixture(b"loader")).unwrap();
+        source.seek(SeekFrom::Start(123)).unwrap();
+        extract_uefi_x64_to_fat32(&mut source, &file, SECTOR, capacity).unwrap();
+        assert_eq!(source.stream_position().unwrap(), 123);
+        assert_eq!(read_at(&mut file, capacity + SECTOR - 512, 6), b"loader");
+        assert_eq!(read_at(&mut file, capacity + SECTOR - 506, 506), [0; 506]);
+        for sector in [1, 7] {
+            assert_eq!(
+                read_at(&mut file, SECTOR + sector * SECTOR + 488, 8),
+                [0, 0, 0, 0, 255, 255, 255, 255]
+            );
+        }
+        let original = read_at(&mut file, 0, (capacity + 2 * SECTOR) as usize);
+        assert_eq!(
+            extract_uefi_x64_to_fat32(&mut source, &file, SECTOR, capacity)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert!(read_at(&mut file, 0, original.len()) == original);
+        assert_extraction_bounds(&mut file, capacity);
+    }
 }
