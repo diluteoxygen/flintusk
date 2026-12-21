@@ -1289,3 +1289,57 @@ fn assert_unrelated_chain_disagreement_rejected(copy: u64) {
     );
     assert!(read_at(&mut file, 0, original.len()) == original);
 }
+
+#[test]
+fn sibling_directory_alias_preserves_image() {
+    assert_sibling_reference_rejected(false, 0x10);
+}
+
+#[test]
+fn sibling_file_alias_preserves_image() {
+    assert_sibling_reference_rejected(false, 0x20);
+}
+
+#[test]
+fn sibling_directory_referencing_next_free_cluster_preserves_image() {
+    assert_sibling_reference_rejected(true, 0x10);
+}
+
+#[test]
+fn sibling_file_referencing_next_free_cluster_preserves_image() {
+    assert_sibling_reference_rejected(true, 0x20);
+}
+
+fn assert_sibling_reference_rejected(next_free: bool, attributes: u8) {
+    use flintusk_image::{create_fat32_directory, format_fat32};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let size = capacity + 2 * SECTOR;
+    let mut file = fixture(size);
+    let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let root = SECTOR + u64::from(layout.first_data_sector) * SECTOR;
+    let sibling = create_fat32_directory(&file, SECTOR, capacity, 2, "OTHER").unwrap();
+    let efi = create_fat32_directory(&file, SECTOR, capacity, 2, "EFI").unwrap();
+    let boot = create_fat32_directory(&file, SECTOR, capacity, efi, "BOOT").unwrap();
+
+    let mut entry = [0; 32];
+    entry[..11].copy_from_slice(b"ALIAS      ");
+    entry[11] = attributes;
+    let cluster = if next_free { boot + 1 } else { boot };
+    entry[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
+    if attributes == 0x20 {
+        entry[28..32].copy_from_slice(&512u32.to_le_bytes());
+    }
+    file.seek(SeekFrom::Start(root + u64::from(sibling - 2) * SECTOR + 64))
+        .unwrap();
+    file.write_all(&entry).unwrap();
+    let original = read_at(&mut file, 0, size as usize);
+    assert_eq!(
+        create_fat32_directory(&file, SECTOR, capacity, boot, "NEW")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(read_at(&mut file, 0, original.len()) == original);
+}

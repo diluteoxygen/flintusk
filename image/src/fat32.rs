@@ -1,4 +1,5 @@
 use crate::iso::{IsoEntry, copy_iso_file};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 #[cfg(unix)]
@@ -494,50 +495,57 @@ pub fn create_fat32_directory(
     }
     let directory = &mut buffer[..cluster_bytes as usize];
     let parent_offset = root + u64::from(parent - 2) * cluster_bytes;
-    read_exact_at(file, directory, parent_offset)?;
-
-    // Verify the parent is reachable from the root through directory entries.
-    // Sequential allocation means each non-root directory predates its children.
-    let mut current = parent;
-    while current != 2 {
-        for fat in fats {
-            let mut links = [0; 8];
-            read_exact_at(file, &mut links, fat + u64::from(current - 1) * 4)?;
-            if links[..4] != 0x0fff_ffffu32.to_le_bytes()
-                || links[4..] != 0x0fff_ffffu32.to_le_bytes()
-            {
-                return Err(invalid());
-            }
-        }
-        let ancestor = entry_cluster(&directory[32..64]);
-        if directory[..32] != short_entry(b".          ", 0x10, current, 0)
-            || directory[32..64] != short_entry(b"..         ", 0x10, ancestor, 0)
-            || ancestor == 1
-            || ancestor == 2
-            || ancestor >= current
-        {
-            return Err(invalid());
-        }
-        let ancestor = if ancestor == 0 { 2 } else { ancestor };
+    // Walk every reachable directory before allocating. Each nonzero live
+    // reference must be unique and allocated, including regular file entries.
+    // Directory clusters are queued only once, bounding traversal by the
+    // allocated cluster count even when directory entries form a cycle.
+    let mut referenced = HashSet::from([2]);
+    let mut pending = vec![(2, 0)];
+    let mut found_parent = false;
+    while let Some((current, ancestor)) = pending.pop() {
         read_exact_at(
             file,
             directory,
-            root + u64::from(ancestor - 2) * cluster_bytes,
+            root + u64::from(current - 2) * cluster_bytes,
         )?;
-        let mut references = directory
-            .chunks_exact(32)
-            .take_while(|entry| entry[0] != 0)
-            .filter(|entry| {
-                entry[0] != 0xe5 && entry[11] != 0x0f && entry_cluster(entry) == current
-            });
-        if references
-            .next()
-            .is_none_or(|entry| entry[11] != 0x10 || entry[0] == b'.')
-            || references.next().is_some()
-        {
-            return Err(invalid());
+        let entries = if current == 2 {
+            &directory[..]
+        } else {
+            // The FAT copies already agree, and a directory must occupy one
+            // complete allocation rather than part of a regular file chain.
+            let mut links = [0; 8];
+            read_exact_at(file, &mut links, fats[0] + u64::from(current - 1) * 4)?;
+            let parent_ref = if ancestor == 2 { 0 } else { ancestor };
+            if links[..4] != 0x0fff_ffffu32.to_le_bytes()
+                || links[4..] != 0x0fff_ffffu32.to_le_bytes()
+                || directory[..32] != short_entry(b".          ", 0x10, current, 0)
+                || directory[32..64] != short_entry(b"..         ", 0x10, parent_ref, 0)
+            {
+                return Err(invalid());
+            }
+            &directory[64..]
+        };
+        found_parent |= current == parent;
+        for entry in entries.chunks_exact(32).take_while(|entry| entry[0] != 0) {
+            if entry[0] == 0xe5 || entry[11] == 0x0f {
+                continue;
+            }
+            let cluster = entry_cluster(entry);
+            if cluster != 0
+                && (cluster < 3 || cluster >= allocated_end || !referenced.insert(cluster))
+            {
+                return Err(invalid());
+            }
+            if entry[11] & 0x10 != 0 {
+                if entry[11] != 0x10 || cluster <= current || entry[0] == b'.' {
+                    return Err(invalid());
+                }
+                pending.push((cluster, current));
+            }
         }
-        current = ancestor;
+    }
+    if !found_parent {
+        return Err(invalid());
     }
     read_exact_at(file, directory, parent_offset)?;
     let slot = directory_entry_slot(directory, &name, 0)?;
