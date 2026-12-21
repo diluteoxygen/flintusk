@@ -211,6 +211,36 @@ pub struct WimSplitPart {
 }
 
 impl WimSplitPart {
+    /// Iterate over the payload placements in destination offset order, leaving
+    /// lookup order intact. Validate the entire contiguous payload before yielding
+    /// any placements. Empty resources at a shared offset precede nonempty ones.
+    pub fn resources_in_destination_order(
+        &self,
+    ) -> io::Result<impl ExactSizeIterator<Item = &WimResourcePlacement>> {
+        let mut resources = self.resources.iter().collect::<Vec<_>>();
+        resources.sort_by_key(|p| (p.destination_offset, p.resource.stored_size));
+
+        let mut offset = HEADER_SIZE as u64;
+        for placement in &resources {
+            if placement.destination_offset != offset {
+                return Err(invalid("noncontiguous WIM resource placement"));
+            }
+            offset = offset
+                .checked_add(placement.resource.stored_size)
+                .ok_or_else(|| invalid("WIM resource placement range overflows"))?;
+        }
+        let payload_end = [self.lookup_table, self.xml]
+            .into_iter()
+            .filter(|resource| *resource != EMPTY_RESOURCE)
+            .map(|resource| resource.offset)
+            .min()
+            .unwrap_or(HEADER_SIZE as u64);
+        if offset != payload_end || offset > self.size_bytes {
+            return Err(invalid("invalid WIM resource payload end"));
+        }
+        Ok(resources.into_iter())
+    }
+
     /// Return the Windows installation split filename for this part.
     pub fn install_filename(&self) -> io::Result<String> {
         if self.part_number == 0 || self.part_number > self.total_parts {
@@ -886,6 +916,133 @@ mod tests {
             file.read_to_end(&mut after).unwrap();
             assert!(after == before);
         }
+    }
+
+    #[test]
+    fn split_resource_iterator_destination_order() {
+        let mut file = split_fixture(&[(2, 10), (0, 20), (4, 30), (6, 40), (0, 0)]);
+        for integrity in [false, true] {
+            let parts = plan_wim_split_with_budget(&mut file, 1024, integrity).unwrap();
+            let part = &parts[0];
+            let lookup_order = part.resources.clone();
+            let resources = part.resources_in_destination_order().unwrap();
+            assert_eq!(resources.len(), 5);
+            assert_eq!(
+                resources
+                    .map(|p| (p.lookup_index, p.destination_offset))
+                    .collect::<Vec<_>>(),
+                [(2, 208), (1, 238), (4, 258), (0, 258), (3, 268)]
+            );
+            assert_eq!(part.lookup_table.offset, 308);
+            assert_eq!(part.resources, lookup_order);
+            assert_eq!(
+                part.resources
+                    .iter()
+                    .map(|p| p.lookup_index)
+                    .collect::<Vec<_>>(),
+                [0, 3, 2, 1, 4]
+            );
+        }
+    }
+
+    #[test]
+    fn split_resource_iterator_empty_parts() {
+        let mut file = split_fixture(&[]);
+        for xml_size in [0, 8] {
+            if xml_size != 0 {
+                let mut descriptor = [0; 24];
+                resource(&mut descriptor, 0, 2, xml_size, 208, xml_size);
+                file.seek(SeekFrom::Start(72)).unwrap();
+                file.write_all(&descriptor).unwrap();
+                file.set_len(208 + xml_size).unwrap();
+            }
+            for integrity in [false, true] {
+                let parts = plan_wim_split_with_budget(&mut file, 1024, integrity).unwrap();
+                let part = &parts[0];
+                assert_eq!(part.resources_in_destination_order().unwrap().len(), 0);
+                let mut invalid = part.clone();
+                invalid.xml = WimResource {
+                    offset: 209,
+                    stored_size: 1,
+                    original_size: 1,
+                    flags: 2,
+                };
+                assert_eq!(
+                    invalid
+                        .resources_in_destination_order()
+                        .err()
+                        .unwrap()
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_resource_iterator_rejects_malformed_ranges() {
+        let mut file = split_fixture(&[(0, 10), (2, 20)]);
+        let parts = plan_wim_split(&mut file, 1024).unwrap();
+        let part = &parts[0];
+        for (index, offset) in [(1, 207), (1, 209), (0, 217), (0, 219), (0, u64::MAX)] {
+            let mut invalid = part.clone();
+            invalid.resources[index].destination_offset = offset;
+            assert_eq!(
+                invalid
+                    .resources_in_destination_order()
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        for lookup_offset in [237, 239] {
+            let mut invalid = part.clone();
+            invalid.lookup_table.offset = lookup_offset;
+            assert_eq!(
+                invalid
+                    .resources_in_destination_order()
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        let mut invalid = part.clone();
+        invalid.xml = WimResource {
+            offset: 237,
+            stored_size: 1,
+            original_size: 1,
+            flags: 2,
+        };
+        assert_eq!(
+            invalid
+                .resources_in_destination_order()
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut invalid = part.clone();
+        invalid.resources[1].resource.stored_size = u64::MAX;
+        assert_eq!(
+            invalid
+                .resources_in_destination_order()
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut invalid = part.clone();
+        invalid.lookup_table = EMPTY_RESOURCE;
+        assert_eq!(
+            invalid
+                .resources_in_destination_order()
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
