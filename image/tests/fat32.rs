@@ -842,6 +842,37 @@ fn extraction_rejects_duplicate_and_insufficient_space_without_writes() {
 }
 
 #[test]
+fn extraction_rejects_corrupt_directory_tree_without_writes() {
+    use flintusk_image::{create_fat32_directory, extract_iso_file_to_fat32, format_fat32};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let size = capacity + 2 * SECTOR;
+    let mut file = fixture(size);
+    let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let root = SECTOR + u64::from(layout.first_data_sector) * SECTOR;
+    let efi = create_fat32_directory(&file, SECTOR, capacity, 2, "EFI").unwrap();
+    let boot = create_fat32_directory(&file, SECTOR, capacity, efi, "BOOT").unwrap();
+    // Corrupt BOOT's parent reference while leaving the root and FAT intact.
+    file.seek(SeekFrom::Start(
+        root + u64::from(boot - 2) * SECTOR + 32 + 26,
+    ))
+    .unwrap();
+    file.write_all(&0u16.to_le_bytes()).unwrap();
+    let original = read_at(&mut file, 0, size as usize);
+    let (mut source, entry) = extraction_source(b"payload");
+
+    assert_eq!(
+        extract_iso_file_to_fat32(&mut source, &entry, &file, SECTOR, capacity, "FILE")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(file.metadata().unwrap().len(), size);
+    assert!(read_at(&mut file, 0, original.len()) == original);
+}
+
+#[test]
 fn extraction_does_not_publish_truncated_iso_file() {
     use flintusk_image::{extract_iso_file_to_fat32, format_fat32};
     use std::io::Seek;

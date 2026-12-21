@@ -665,7 +665,10 @@ pub fn extract_iso_file_to_fat32<R: Read + Seek>(
             "expected an ISO file within the FAT32 file size limit",
         ));
     }
-    let (layout, _) = checked_partition(file, offset, capacity)?;
+    let (layout, hidden_sectors) = checked_partition(file, offset, capacity)?;
+    let free = allocation_metadata(file, offset, layout, hidden_sectors)?;
+    let allocated_end = layout.cluster_count + 2 - free;
+    validate_directory_tree(file, offset, layout, allocated_end, 2)?;
     let root = offset + u64::from(layout.first_data_sector) * SECTOR_SIZE;
     let mut directory = [0; 32 * 1024];
     let directory = &mut directory[..usize::from(layout.sectors_per_cluster) * 512];
