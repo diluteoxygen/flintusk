@@ -64,6 +64,62 @@ pub fn validate_wim_lookup_table<R: Read + Seek>(source: &mut R) -> io::Result<(
     result
 }
 
+/// Validate the optional WIM integrity table header and digest array length.
+/// The digest count covers the bytes from the WIM header end through the lookup
+/// table end. Digest contents are not verified.
+/// Restores the original stream position on success or error.
+pub fn validate_wim_integrity_table<R: Read + Seek>(source: &mut R) -> io::Result<()> {
+    let position = source.stream_position()?;
+    let result = parse_header(source).and_then(|header| validate_integrity(source, &header));
+    source.seek(SeekFrom::Start(position))?;
+    result
+}
+
+fn validate_integrity<R: Read + Seek>(source: &mut R, header: &WimHeader) -> io::Result<()> {
+    let table = header.integrity;
+    if table == EMPTY_RESOURCE {
+        return Ok(());
+    }
+    if table.flags != 0 || table.stored_size != table.original_size {
+        return Err(invalid("unsupported WIM integrity table layout"));
+    }
+    if table.stored_size < 12 {
+        return Err(invalid("truncated WIM integrity table header"));
+    }
+    source.seek(SeekFrom::Start(table.offset))?;
+    let mut bytes = [0; 12];
+    source.read_exact(&mut bytes).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            invalid("truncated WIM integrity table header")
+        } else {
+            error
+        }
+    })?;
+    let length = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+    let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let chunk_size = u32::from_le_bytes(bytes[8..].try_into().unwrap());
+    if chunk_size == 0 {
+        return Err(invalid("zero WIM integrity chunk size"));
+    }
+    let expected_length = count
+        .checked_mul(20)
+        .and_then(|size| size.checked_add(12))
+        .ok_or_else(|| invalid("WIM integrity table length overflows"))?;
+    if length != expected_length || u64::from(length) != table.stored_size {
+        return Err(invalid("inconsistent WIM integrity table length"));
+    }
+    let covered = header
+        .lookup_table
+        .offset
+        .checked_add(header.lookup_table.stored_size)
+        .and_then(|end| end.checked_sub(HEADER_SIZE as u64))
+        .ok_or_else(|| invalid("invalid WIM integrity coverage range"))?;
+    if covered.div_ceil(u64::from(chunk_size)) != u64::from(count) {
+        return Err(invalid("inconsistent WIM integrity digest count"));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WimResourcePlacement {
     pub lookup_index: u64,
@@ -863,6 +919,83 @@ mod tests {
         assert_eq!(parts[0].boot_index, 0);
         assert_eq!(parts[1].boot_metadata, EMPTY_RESOURCE);
         assert_eq!(parts[1].boot_index, 0);
+    }
+
+    fn integrity_fixture(length: u32, count: u32, chunk: u32, stored_size: usize) -> Vec<u8> {
+        let mut bytes = lookup_fixture();
+        let offset = bytes.len();
+        resource(
+            &mut bytes,
+            124,
+            0,
+            stored_size as u64,
+            offset as u64,
+            stored_size as u64,
+        );
+        bytes.extend_from_slice(&length.to_le_bytes());
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes.extend_from_slice(&chunk.to_le_bytes());
+        bytes.resize(offset + stored_size, 0x42);
+        bytes
+    }
+
+    fn check_integrity(bytes: &[u8], valid: bool) {
+        let mut file = fixture(bytes, bytes.len() as u64);
+        let result = validate_wim_integrity_table(&mut file);
+        if valid {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+        assert_eq!(file.stream_position().unwrap(), 17);
+        file.rewind().unwrap();
+        let mut actual = Vec::new();
+        file.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, bytes);
+    }
+
+    #[test]
+    fn validates_optional_integrity_tables() {
+        let mut absent = lookup_fixture();
+        absent[124..148].fill(0);
+        check_integrity(&absent, true);
+        // The covered range is 1920 bytes, ending at the lookup table end.
+        for (count, chunk) in [(1, 1920), (2, 960), (3, 959)] {
+            let length = 12 + 20 * count;
+            let bytes = integrity_fixture(length, count, chunk, length as usize);
+            check_integrity(&bytes, true);
+        }
+        let mut bytes = integrity_fixture(52, 2, 960, 52);
+        // Padding before the integrity table is outside the covered range.
+        bytes.splice(2128..2128, [0; 100]);
+        resource(&mut bytes, 124, 0, 52, 2228, 52);
+        check_integrity(&bytes, true);
+    }
+
+    #[test]
+    fn rejects_malformed_integrity_tables() {
+        for (length, count, chunk, stored) in [
+            (12, 0, 1920, 11),
+            (32, 1, 0, 32),
+            (12, 0, 1920, 12),
+            (32, 1, 960, 32),
+            (52, 2, 1920, 52),
+            (32, 1, 1920, 31),
+            (32, 1, 1920, 33),
+            (52, 1, 1920, 52),
+            (32, u32::MAX, 1, 32),
+        ] {
+            check_integrity(&integrity_fixture(length, count, chunk, stored), false);
+        }
+        let mut bytes = integrity_fixture(32, 1, 1920, 32);
+        resource(&mut bytes, 124, 0, 32, u64::MAX - 15, 32);
+        check_integrity(&bytes, false);
+        let mut bytes = integrity_fixture(32, 1, 1920, 32);
+        resource(&mut bytes, 124, 4, 32, 2128, 52);
+        check_integrity(&bytes, false);
+        let mut bytes = integrity_fixture(32, 1, 1920, 32);
+        bytes.pop();
+        check_integrity(&bytes, false);
     }
 
     #[test]
