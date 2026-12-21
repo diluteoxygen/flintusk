@@ -67,7 +67,8 @@ pub fn validate_wim_lookup_table<R: Read + Seek>(source: &mut R) -> io::Result<(
 
 /// Validate the optional WIM integrity table header and digest array length.
 /// The digest count covers the bytes from the WIM header end through the lookup
-/// table end. Digest contents are not verified.
+/// table end, or zero bytes if the lookup table is absent. Digest contents
+/// are not verified.
 /// Restores the original stream position on success or error.
 pub fn validate_wim_integrity_table<R: Read + Seek>(source: &mut R) -> io::Result<()> {
     let position = source.stream_position()?;
@@ -99,11 +100,15 @@ fn validate_integrity<R: Read + Seek>(source: &mut R, header: &WimHeader) -> io:
     if table.stored_size < 12 {
         return Err(invalid("truncated WIM integrity table header"));
     }
-    let lookup_end = header
-        .lookup_table
-        .offset
-        .checked_add(header.lookup_table.stored_size)
-        .ok_or_else(|| invalid("invalid WIM integrity coverage range"))?;
+    let lookup_end = if header.lookup_table == EMPTY_RESOURCE {
+        HEADER_SIZE as u64
+    } else {
+        header
+            .lookup_table
+            .offset
+            .checked_add(header.lookup_table.stored_size)
+            .ok_or_else(|| invalid("invalid WIM integrity coverage range"))?
+    };
     if table.offset < lookup_end {
         return Err(invalid(
             "WIM integrity table starts before lookup table end",
@@ -1076,6 +1081,50 @@ mod tests {
         bytes.splice(2128..2128, [0; 100]);
         resource(&mut bytes, 124, 0, 52, 2228, 52);
         check_integrity(&bytes, true);
+    }
+
+    #[test]
+    fn validates_empty_part_with_integrity_table() {
+        let mut bytes = header().to_vec();
+        bytes[44..148].fill(0);
+        resource(&mut bytes, 124, 0, 12, 208, 12);
+        bytes.extend_from_slice(&12u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&INTEGRITY_CHUNK_SIZE.to_le_bytes());
+        check_integrity(&bytes, true);
+
+        let mut file = fixture(&bytes, 220);
+        let parts = plan_wim_split_with_integrity(&mut file, 220).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].size_bytes, 220);
+        assert_eq!(parts[0].lookup_table, EMPTY_RESOURCE);
+        assert_eq!(
+            parts[0].integrity,
+            read_wim_header(&mut file).unwrap().integrity
+        );
+        assert_eq!(file.stream_position().unwrap(), 17);
+        assert_eq!(
+            plan_wim_split_with_integrity(&mut file, 219)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(file.stream_position().unwrap(), 17);
+        file.rewind().unwrap();
+        let mut actual = Vec::new();
+        file.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, bytes);
+
+        for count in [1u32, u32::MAX] {
+            let mut malformed = bytes.clone();
+            malformed[212..216].copy_from_slice(&count.to_le_bytes());
+            check_integrity(&malformed, false);
+        }
+        for offset in [207, 209] {
+            let mut malformed = bytes.clone();
+            resource(&mut malformed, 48, 2, 0, offset, 0);
+            check_integrity(&malformed, false);
+        }
     }
 
     #[test]
