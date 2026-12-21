@@ -75,6 +75,31 @@ pub fn validate_wim_integrity_table<R: Read + Seek>(source: &mut R) -> io::Resul
     let position = source.stream_position()?;
     let result = parse_header(source).and_then(|header| validate_integrity(source, &header));
     source.seek(SeekFrom::Start(position))?;
+    result.map(|_| ())
+}
+
+/// Visit each checked WIM integrity chunk range and its stored 20-byte digest.
+/// An absent or empty table yields no visits. The table structure is validated
+/// before visiting, and digests are read one at a time without hashing.
+/// A read or visitor error stops traversal, possibly after earlier visits.
+/// Restores the original stream position on success or error.
+pub fn visit_wim_integrity_digests<R: Read + Seek>(
+    source: &mut R,
+    mut visit: impl FnMut(Range<u64>, [u8; 20]) -> io::Result<()>,
+) -> io::Result<()> {
+    let position = source.stream_position()?;
+    let result = (|| {
+        let header = parse_header(source)?;
+        if let Some(chunk_size) = validate_integrity(source, &header)? {
+            for range in wim_integrity_chunks(header.lookup_table, chunk_size)? {
+                let mut digest = [0; 20];
+                source.read_exact(&mut digest)?;
+                visit(range, digest)?;
+            }
+        }
+        Ok(())
+    })();
+    source.seek(SeekFrom::Start(position))?;
     result
 }
 
@@ -121,10 +146,13 @@ pub fn wim_integrity_chunks(
     }))
 }
 
-fn validate_integrity<R: Read + Seek>(source: &mut R, header: &WimHeader) -> io::Result<()> {
+fn validate_integrity<R: Read + Seek>(
+    source: &mut R,
+    header: &WimHeader,
+) -> io::Result<Option<u32>> {
     let table = header.integrity;
     if table == EMPTY_RESOURCE {
-        return Ok(());
+        return Ok(None);
     }
     if table.flags != 0 || table.stored_size != table.original_size {
         return Err(invalid("unsupported WIM integrity table layout"));
@@ -158,7 +186,7 @@ fn validate_integrity<R: Read + Seek>(source: &mut R, header: &WimHeader) -> io:
     if count != (expected_length - 12) / 20 {
         return Err(invalid("inconsistent WIM integrity digest count"));
     }
-    Ok(())
+    Ok(Some(chunk_size))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1056,6 +1084,114 @@ mod tests {
         let mut actual = Vec::new();
         file.read_to_end(&mut actual).unwrap();
         assert_eq!(actual, bytes);
+    }
+
+    #[test]
+    fn visits_absent_and_empty_integrity_tables() {
+        let mut absent = lookup_fixture();
+        absent[124..148].fill(0);
+        let mut empty = header().to_vec();
+        empty[44..148].fill(0);
+        resource(&mut empty, 124, 0, 12, 208, 12);
+        empty.extend_from_slice(&12u32.to_le_bytes());
+        empty.extend_from_slice(&0u32.to_le_bytes());
+        empty.extend_from_slice(&960u32.to_le_bytes());
+
+        for bytes in [absent, empty] {
+            let mut file = fixture(&bytes, bytes.len() as u64);
+            visit_wim_integrity_digests(&mut file, |_, _| panic!("unexpected digest")).unwrap();
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
+    fn visits_distinct_integrity_digests_in_chunk_order() {
+        for chunk in [960, 1000] {
+            let mut bytes = integrity_fixture(52, 2, chunk, 52);
+            bytes[2140..2160].fill(0x11);
+            bytes[2160..2180].fill(0x22);
+            let mut file = fixture(&bytes, bytes.len() as u64);
+            let mut pairs = Vec::new();
+            visit_wim_integrity_digests(&mut file, |range, digest| {
+                pairs.push((range, digest));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                pairs,
+                vec![
+                    (208..208 + u64::from(chunk), [0x11; 20]),
+                    (208 + u64::from(chunk)..2128, [0x22; 20])
+                ]
+            );
+            assert_eq!(file.stream_position().unwrap(), 17);
+            file.rewind().unwrap();
+            let mut actual = Vec::new();
+            file.read_to_end(&mut actual).unwrap();
+            assert_eq!(actual, bytes);
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_integrity_counts_before_visiting() {
+        for count in [0, 1, 3, u32::MAX] {
+            let bytes = integrity_fixture(52, count, 960, 52);
+            let mut file = fixture(&bytes, bytes.len() as u64);
+            let result = visit_wim_integrity_digests(&mut file, |_, _| panic!("unexpected digest"));
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
+
+    struct ShortDigestRead {
+        source: std::fs::File,
+        readable_end: u64,
+    }
+
+    impl Read for ShortDigestRead {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let remaining = self
+                .readable_end
+                .saturating_sub(self.source.stream_position()?);
+            let size = remaining.min(buf.len() as u64) as usize;
+            self.source.read(&mut buf[..size])
+        }
+    }
+
+    impl Seek for ShortDigestRead {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.source.seek(position)
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_integrity_digest_reads() {
+        let bytes = integrity_fixture(52, 2, 960, 52);
+        for (readable_end, expected_count) in [(2159, 0), (2179, 1)] {
+            let mut source = ShortDigestRead {
+                source: fixture(&bytes, bytes.len() as u64),
+                readable_end,
+            };
+            assert!(validate_wim_integrity_table(&mut source).is_ok());
+            let mut count = 0;
+            let result = visit_wim_integrity_digests(&mut source, |_, _| {
+                count += 1;
+                Ok(())
+            });
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(count, expected_count);
+            assert_eq!(source.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
+    fn restores_position_after_integrity_visitor_error() {
+        let bytes = integrity_fixture(52, 2, 960, 52);
+        let mut file = fixture(&bytes, bytes.len() as u64);
+        let result =
+            visit_wim_integrity_digests(&mut file, |_, _| Err(io::Error::other("visitor stopped")));
+        assert_eq!(result.unwrap_err().to_string(), "visitor stopped");
+        assert_eq!(file.stream_position().unwrap(), 17);
     }
 
     #[test]
