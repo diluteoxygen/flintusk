@@ -2082,25 +2082,28 @@ fn propagates_uefi_x64_loader_read_failure() {
 
     let capacity = MIN_SECTORS * SECTOR;
     let mut file = fixture(capacity + 2 * SECTOR);
-    format_fat32(&mut file, SECTOR, capacity).unwrap();
-    let before = read_at(&mut file, SECTOR, capacity as usize);
+    let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let root = SECTOR + u64::from(layout.first_data_sector) * SECTOR;
 
     let error = extract_uefi_x64_to_fat32(&mut source, &file, SECTOR, capacity).unwrap_err();
-    let after = read_at(&mut file, SECTOR, capacity as usize);
-    let mut changed: Vec<std::ops::Range<usize>> = Vec::new();
-    for (sector, (old, new)) in before
-        .chunks_exact(512)
-        .zip(after.chunks_exact(512))
-        .enumerate()
-    {
-        if old != new {
-            match changed.last_mut() {
-                Some(range) if range.end == sector => range.end += 1,
-                _ => changed.push(sector..sector + 1),
-            }
-        }
+
+    for (position, name, cluster) in [
+        (root, b"EFI        ", 3u16),
+        (root + SECTOR + 64, b"BOOT       ", 4),
+        (root + 2 * SECTOR, b".          ", 4),
+        (root + 2 * SECTOR + 32, b"..         ", 3),
+    ] {
+        let mut expected = [0; 32];
+        expected[..11].copy_from_slice(name);
+        expected[11] = 0x10;
+        expected[26..28].copy_from_slice(&cluster.to_le_bytes());
+        assert_eq!(read_at(&mut file, position, 32), expected);
     }
-    eprintln!("changed partition-relative sector ranges: {changed:?}");
+    assert_eq!(
+        read_at(&mut file, root + 2 * SECTOR + 64, 1),
+        [0],
+        "BOOT directory must end before a loader entry becomes visible"
+    );
 
     assert_eq!(error.kind(), ErrorKind::Other);
     assert_eq!(error.to_string(), "injected loader read failure");
