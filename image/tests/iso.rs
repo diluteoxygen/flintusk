@@ -1306,3 +1306,158 @@ fn windows_install_wim_multi_extent_across_directory_blocks() {
         std::io::ErrorKind::InvalidData
     );
 }
+
+#[test]
+fn install_wim_stream_reads_and_seeks_across_extents() {
+    use std::io::{ErrorKind, Read};
+
+    let name = b"INSTALL.WIM;1";
+    let mut source =
+        sparse_install_fixture(&[record(name, 28, 2048, 128), record(name, 24, 3, 0)], 32);
+    source.seek(SeekFrom::Start(28 * SECTOR as u64)).unwrap();
+    source.write_all(&[b'a'; SECTOR]).unwrap();
+    source.write_all(b"wrong").unwrap();
+    source.seek(SeekFrom::Start(24 * SECTOR as u64)).unwrap();
+    source.write_all(b"bcdef").unwrap();
+    let extents = install_extents(&mut source).unwrap().unwrap();
+    let mut stream = extents.reader(&mut source).unwrap();
+    assert_eq!(stream.stream_position().unwrap(), 0);
+    assert_eq!(stream.seek(SeekFrom::Start(2047)).unwrap(), 2047);
+    let mut bytes = [0; 4];
+    stream.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"abcd");
+    assert_eq!(stream.read(&mut bytes).unwrap(), 0);
+    assert_eq!(stream.seek(SeekFrom::End(-3)).unwrap(), 2048);
+    stream.read_exact(&mut bytes[..3]).unwrap();
+    assert_eq!(&bytes[..3], b"bcd");
+    assert_eq!(stream.seek(SeekFrom::Current(-4)).unwrap(), 2047);
+    for invalid in [
+        SeekFrom::Start(2052),
+        SeekFrom::Start(u64::MAX),
+        SeekFrom::Current(i64::MIN),
+        SeekFrom::Current(i64::MAX),
+        SeekFrom::End(1),
+        SeekFrom::End(-2052),
+    ] {
+        assert_eq!(
+            stream.seek(invalid).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(stream.stream_position().unwrap(), 2047);
+    }
+    assert_eq!(stream.read(&mut []).unwrap(), 0);
+    assert_eq!(stream.stream_position().unwrap(), 2047);
+}
+
+#[test]
+fn install_wim_stream_rejects_invalid_ranges_and_truncation() {
+    use std::io::{ErrorKind, Read};
+
+    let mut source = sparse_install_fixture(&[record(b"INSTALL.WIM", 24, 17, 0)], 32);
+    let extents = install_extents(&mut source).unwrap().unwrap();
+    for (offset, size, total, is_dir) in [
+        (u64::MAX, 17, 17, false),
+        (32 * 2048, 17, 17, false),
+        (24 * 2048, 17, 18, false),
+        (24 * 2048, 17, 17, true),
+    ] {
+        let mut invalid = extents.clone();
+        invalid.extents[0].offset_bytes = offset;
+        invalid.extents[0].size_bytes = size;
+        invalid.extents[0].is_dir = is_dir;
+        invalid.size_bytes = total;
+        assert_eq!(
+            invalid.reader(&mut source).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+    let clone = source.try_clone().unwrap();
+    let mut stream = extents.reader(&mut source).unwrap();
+    clone.set_len(24 * 2048 + 2).unwrap();
+    let mut bytes = [0; 17];
+    assert_eq!(
+        stream.read_exact(&mut bytes).unwrap_err().kind(),
+        ErrorKind::UnexpectedEof
+    );
+    drop(stream);
+    assert_eq!(
+        extents.reader(&mut source).err().unwrap().kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn install_wim_stream_seeks_beyond_four_gib() {
+    use std::io::Read;
+
+    let first_size = u32::MAX - 2047;
+    let mut source = sparse_install_fixture(
+        &[
+            record(b"INSTALL.WIM", 100, first_size, 128),
+            record(b"INSTALL.WIM", 24, 4097, 0),
+        ],
+        100 + first_size / 2048,
+    );
+    source
+        .seek(SeekFrom::Start(100 * 2048 + u64::from(first_size) - 1))
+        .unwrap();
+    source.write_all(b"a").unwrap();
+    source.seek(SeekFrom::Start(24 * 2048)).unwrap();
+    source.write_all(b"b").unwrap();
+    source.seek(SeekFrom::Start(25 * 2048)).unwrap();
+    source.write_all(b"c").unwrap();
+    let extents = install_extents(&mut source).unwrap().unwrap();
+    let mut stream = extents.reader(&mut source).unwrap();
+    assert_eq!(stream.seek(SeekFrom::End(0)).unwrap(), (1u64 << 32) + 2049);
+    stream
+        .seek(SeekFrom::Start(u64::from(first_size) - 1))
+        .unwrap();
+    let mut bytes = [0; 2];
+    stream.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"ab");
+    stream.seek(SeekFrom::Start(1u64 << 32)).unwrap();
+    stream.read_exact(&mut bytes[..1]).unwrap();
+    assert_eq!(bytes[0], b'c');
+}
+
+#[test]
+fn wim_header_spans_extent_stream_and_restores_cursor() {
+    use flintusk_image::{IsoEntry, IsoFileExtents, read_wim_header};
+
+    let mut header = [0; 208];
+    header[..8].copy_from_slice(b"MSWIM\0\0\0");
+    header[8..12].copy_from_slice(&208u32.to_le_bytes());
+    header[40..42].copy_from_slice(&1u16.to_le_bytes());
+    header[42..44].copy_from_slice(&1u16.to_le_bytes());
+    let mut source = file(&[0; 512]);
+    source.seek(SeekFrom::Start(300)).unwrap();
+    source.write_all(&header[..60]).unwrap();
+    source.seek(SeekFrom::Start(100)).unwrap();
+    source.write_all(&header[60..]).unwrap();
+    let extents = IsoFileExtents {
+        extents: [(300, 60), (100, 148)]
+            .into_iter()
+            .map(|(offset_bytes, size_bytes)| IsoEntry {
+                name: "INSTALL.WIM".into(),
+                offset_bytes,
+                size_bytes,
+                is_dir: false,
+            })
+            .collect(),
+        size_bytes: 208,
+    };
+    let mut stream = extents.reader(&mut source).unwrap();
+    stream.seek(SeekFrom::Start(67)).unwrap();
+    assert_eq!(read_wim_header(&mut stream).unwrap().part_number, 1);
+    assert_eq!(stream.stream_position().unwrap(), 67);
+    drop(stream);
+    source.seek(SeekFrom::Start(300)).unwrap();
+    source.write_all(b"X").unwrap();
+    let mut stream = extents.reader(&mut source).unwrap();
+    stream.seek(SeekFrom::Start(67)).unwrap();
+    assert_eq!(
+        read_wim_header(&mut stream).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(stream.stream_position().unwrap(), 67);
+}

@@ -172,6 +172,89 @@ pub struct IsoFileExtents {
     pub size_bytes: u64,
 }
 
+impl IsoFileExtents {
+    /// Open a logical stream over the file sections in directory-record order.
+    /// Seeks are limited to the inclusive range from zero to the file length.
+    /// Reads may stop at section boundaries and report premature EOF as an error.
+    pub fn reader<'a, R: Read + Seek>(
+        &'a self,
+        source: &'a mut R,
+    ) -> io::Result<impl Read + Seek + 'a> {
+        let position = source.stream_position()?;
+        let size = source.seek(SeekFrom::End(0))?;
+        source.seek(SeekFrom::Start(position))?;
+        let mut ends = Vec::with_capacity(self.extents.len());
+        let mut length = 0u64;
+        for entry in &self.extents {
+            if entry.is_dir
+                || entry
+                    .offset_bytes
+                    .checked_add(entry.size_bytes)
+                    .is_none_or(|end| end > size)
+            {
+                return Err(invalid("invalid ISO file extent"));
+            }
+            length = length
+                .checked_add(entry.size_bytes)
+                .ok_or_else(|| invalid("ISO file length overflows"))?;
+            ends.push(length);
+        }
+        if length != self.size_bytes || ends.is_empty() {
+            return Err(invalid("inconsistent ISO file length"));
+        }
+        Ok(IsoExtentReader {
+            source,
+            file: self,
+            ends,
+            position: 0,
+        })
+    }
+}
+
+struct IsoExtentReader<'a, R> {
+    source: &'a mut R,
+    file: &'a IsoFileExtents,
+    ends: Vec<u64>,
+    position: u64,
+}
+
+impl<R: Read + Seek> Read for IsoExtentReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() || self.position == self.file.size_bytes {
+            return Ok(0);
+        }
+        let index = self.ends.partition_point(|&end| end <= self.position);
+        let entry = &self.file.extents[index];
+        let remaining = self.ends[index] - self.position;
+        let offset = entry.offset_bytes + (entry.size_bytes - remaining);
+        let len = remaining.min(buffer.len() as u64) as usize;
+        self.source.seek(SeekFrom::Start(offset))?;
+        let read = self.source.read(&mut buffer[..len])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated ISO file extent",
+            ));
+        }
+        self.position += read as u64;
+        Ok(read)
+    }
+}
+
+impl<R> Seek for IsoExtentReader<'_, R> {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let position = match from {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+            SeekFrom::End(offset) => self.file.size_bytes.checked_add_signed(offset),
+        }
+        .filter(|&position| position <= self.file.size_bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek outside ISO file"))?;
+        self.position = position;
+        Ok(position)
+    }
+}
+
 /// Find SOURCES/INSTALL.WIM (optionally suffixed with ;1), including multi-extent
 /// files. Requires consecutive sections with matching identifiers and flags,
 /// block-aligned non-final lengths and non-overlapping, in-volume extents.
