@@ -1771,6 +1771,40 @@ fn rejects_repeated_uefi_x64_extraction_without_writes() {
 }
 
 #[test]
+fn rejects_uefi_x64_extraction_with_insufficient_clusters_without_writes() {
+    use flintusk_image::{allocate_fat32, extract_uefi_x64_to_fat32, format_fat32};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let mut source = tempfile::tempfile().unwrap();
+    source.write_all(&uefi_iso_fixture(&[0x42; 513])).unwrap();
+    source.seek(SeekFrom::Start(123)).unwrap();
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let mut file = fixture(capacity + 2 * SECTOR);
+    let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+    assert_eq!(layout.sectors_per_cluster, 1);
+    // Leave three clusters free: two for directories and one for the loader.
+    allocate_fat32(
+        &file,
+        SECTOR,
+        capacity,
+        u64::from(layout.cluster_count - 4) * SECTOR,
+    )
+    .unwrap();
+    let original = read_at(&mut file, 0, (capacity + 2 * SECTOR) as usize);
+
+    assert_eq!(
+        extract_uefi_x64_to_fat32(&mut source, &file, SECTOR, capacity)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StorageFull
+    );
+    assert_eq!(source.stream_position().unwrap(), 123);
+    assert_extraction_bounds(&mut file, capacity);
+    assert!(read_at(&mut file, 0, original.len()) == original);
+}
+
+#[test]
 fn rejects_missing_or_malformed_uefi_x64_paths_without_writes() {
     use flintusk_image::{extract_uefi_x64_to_fat32, format_fat32};
     use std::io::{Seek, SeekFrom, Write};

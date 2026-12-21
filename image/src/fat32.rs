@@ -741,8 +741,9 @@ pub fn extract_iso_file_to_fat32_directory<R: Read + Seek>(
 }
 
 /// Extract EFI/BOOT/BOOTX64.EFI from an ISO into a freshly formatted FAT32
-/// partition, creating both directories. A missing path returns NotFound;
-/// malformed ISO paths and empty loaders are rejected before modifying the destination.
+/// partition, creating both directories. A missing path returns NotFound.
+/// Malformed ISO paths, empty loaders and insufficient cluster capacity are
+/// rejected before modifying the destination.
 /// The source cursor is restored on success or error. Source stability,
 /// exclusive destination access, and write error handling follow
 /// extract_iso_file_to_fat32.
@@ -758,6 +759,16 @@ pub fn extract_uefi_x64_to_fat32<R: Read + Seek>(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "empty x64 UEFI loader",
+        ));
+    }
+    let (layout, hidden_sectors) = checked_partition(file, offset, capacity)?;
+    let free = allocation_metadata(file, offset, layout, hidden_sectors)?;
+    let cluster_bytes = u64::from(layout.sectors_per_cluster) * SECTOR_SIZE;
+    let required = 2 + entry.size_bytes.div_ceil(cluster_bytes);
+    if required > u64::from(free) {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "insufficient FAT32 clusters",
         ));
     }
     let efi = create_fat32_directory(file, offset, capacity, 2, "EFI")?;
