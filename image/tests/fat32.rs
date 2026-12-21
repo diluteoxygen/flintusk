@@ -1772,10 +1772,19 @@ fn rejects_repeated_uefi_x64_extraction_without_writes() {
 
 #[test]
 fn extracts_uefi_x64_loader_with_exact_cluster_capacity() {
+    assert_exact_uefi_x64_capacity(513, 4);
+}
+
+#[test]
+fn extracts_single_cluster_uefi_x64_loader_with_exact_cluster_capacity() {
+    assert_exact_uefi_x64_capacity(512, 3);
+}
+
+fn assert_exact_uefi_x64_capacity(payload_len: usize, free_clusters: u32) {
     use flintusk_image::{allocate_fat32, extract_uefi_x64_to_fat32, format_fat32};
     use std::io::{Seek, SeekFrom, Write};
 
-    let payload: Vec<u8> = (0..513).map(|i| (i % 251) as u8).collect();
+    let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
     let mut source = tempfile::tempfile().unwrap();
     source.write_all(&uefi_iso_fixture(&payload)).unwrap();
     source.seek(SeekFrom::Start(123)).unwrap();
@@ -1788,11 +1797,11 @@ fn extracts_uefi_x64_loader_with_exact_cluster_capacity() {
         &file,
         SECTOR,
         capacity,
-        u64::from(layout.cluster_count - 5) * SECTOR,
+        u64::from(layout.cluster_count - free_clusters - 1) * SECTOR,
     )
     .unwrap();
 
-    let efi = layout.cluster_count - 2;
+    let efi = layout.cluster_count + 2 - free_clusters;
     let boot = efi + 1;
     let loader = boot + 1;
     let fat_size = u64::from(layout.sectors_per_fat) * SECTOR;
@@ -1808,11 +1817,14 @@ fn extracts_uefi_x64_loader_with_exact_cluster_capacity() {
             .chunks_exact(4)
             .all(|entry| entry != [0; 4])
     );
-    assert_eq!(&expected_fat[efi as usize * 4..], &[0; 16]);
+    assert_eq!(
+        &expected_fat[efi as usize * 4..],
+        &vec![0; free_clusters as usize * 4]
+    );
     for sector in [1, 7] {
         assert_eq!(
             read_at(&mut file, SECTOR + sector * SECTOR + 488, 4),
-            4u32.to_le_bytes()
+            free_clusters.to_le_bytes()
         );
     }
 
@@ -1839,17 +1851,22 @@ fn extracts_uefi_x64_loader_with_exact_cluster_capacity() {
     assert_eq!(read_at(&mut file, data(efi), 512), directory);
     directory[..32].copy_from_slice(&entry(b".          ", 0x10, boot, 0));
     directory[32..64].copy_from_slice(&entry(b"..         ", 0x10, efi, 0));
-    directory[64..96].copy_from_slice(&entry(b"BOOTX64 EFI", 0x20, loader, 513));
+    directory[64..96].copy_from_slice(&entry(b"BOOTX64 EFI", 0x20, loader, payload_len as u32));
     assert_eq!(read_at(&mut file, data(boot), 512), directory);
     assert_eq!(read_at(&mut file, data(loader), payload.len()), payload);
-    assert_eq!(read_at(&mut file, data(loader) + 513, 511), [0xa5; 511]);
+    let slack = (free_clusters - 2) as usize * SECTOR as usize - payload_len;
+    assert_eq!(
+        read_at(&mut file, data(loader) + payload_len as u64, slack),
+        vec![0xa5; slack]
+    );
 
-    for (cluster, link) in [
-        (efi, 0x0fff_ffff),
-        (boot, 0x0fff_ffff),
-        (loader, loader + 1),
-        (loader + 1, 0x0fff_ffff),
-    ] {
+    let last_cluster = layout.cluster_count + 1;
+    for cluster in efi..=last_cluster {
+        let link = if cluster >= loader && cluster < last_cluster {
+            cluster + 1
+        } else {
+            0x0fff_ffff
+        };
         let offset = cluster as usize * 4;
         expected_fat[offset..offset + 4].copy_from_slice(&link.to_le_bytes());
     }
