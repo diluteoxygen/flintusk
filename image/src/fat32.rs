@@ -1,4 +1,4 @@
-use crate::iso::{IsoEntry, copy_iso_file};
+use crate::iso::{IsoEntry, copy_iso_file, find_uefi_x64};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
@@ -738,6 +738,25 @@ pub fn extract_iso_file_to_fat32_directory<R: Read + Seek>(
         allocation,
         entry.size_bytes,
     )
+}
+
+/// Extract EFI/BOOT/BOOTX64.EFI from an ISO into a freshly formatted FAT32
+/// partition, creating both directories. A missing path returns NotFound;
+/// malformed ISO paths are rejected before modifying the destination.
+/// The source cursor is restored on success or error. Source stability,
+/// exclusive destination access, and write error handling follow
+/// extract_iso_file_to_fat32.
+pub fn extract_uefi_x64_to_fat32<R: Read + Seek>(
+    source: &mut R,
+    file: &File,
+    offset: u64,
+    capacity: u64,
+) -> io::Result<()> {
+    let entry = find_uefi_x64(source)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ISO has no x64 UEFI loader"))?;
+    let efi = create_fat32_directory(file, offset, capacity, 2, "EFI")?;
+    let boot = create_fat32_directory(file, offset, capacity, efi, "BOOT")?;
+    extract_iso_file_to_fat32_directory(source, &entry, file, offset, capacity, boot, "BOOTX64.EFI")
 }
 
 fn short_name(name: &str) -> io::Result<[u8; 11]> {

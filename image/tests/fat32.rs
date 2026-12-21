@@ -1601,26 +1601,7 @@ fn extracts_iso_file_into_nested_fat32_directory() {
     use std::io::{Seek, SeekFrom, Write};
 
     let payload: Vec<u8> = (0..513).map(|i| (i % 251) as u8).collect();
-    let mut data = vec![0; 2 * 2048];
-    data.extend_from_slice(&payload);
-    let (mut iso, _) = iso_fixture(&data);
-    for (block, name, extent, size, flags) in [
-        (18, b"EFI".as_slice(), 19u32, 2048u32, 2),
-        (19, b"BOOT".as_slice(), 20, 2048, 2),
-        (20, b"BOOTX64.EFI;1".as_slice(), 21, payload.len() as u32, 0),
-    ] {
-        let length = 33 + name.len() + usize::from(name.len().is_multiple_of(2));
-        let record = &mut iso[block * 2048..block * 2048 + length];
-        record[0] = length as u8;
-        record[2..6].copy_from_slice(&extent.to_le_bytes());
-        record[6..10].copy_from_slice(&extent.to_be_bytes());
-        record[10..14].copy_from_slice(&size.to_le_bytes());
-        record[14..18].copy_from_slice(&size.to_be_bytes());
-        record[25] = flags;
-        record[28..32].copy_from_slice(&[1, 0, 0, 1]);
-        record[32] = name.len() as u8;
-        record[33..33 + name.len()].copy_from_slice(name);
-    }
+    let iso = uefi_iso_fixture(&payload);
     let mut source = tempfile::tempfile().unwrap();
     source.write_all(&iso).unwrap();
     source.seek(SeekFrom::Start(123)).unwrap();
@@ -1684,6 +1665,106 @@ fn extracts_iso_file_into_nested_fat32_directory() {
             .kind(),
             error
         );
+        assert!(read_at(&mut file, 0, original.len()) == original);
+        assert_extraction_bounds(&mut file, capacity);
+    }
+}
+
+fn uefi_iso_fixture(payload: &[u8]) -> Vec<u8> {
+    let mut data = vec![0; 2 * 2048];
+    data.extend_from_slice(payload);
+    let (mut iso, _) = iso_fixture(&data);
+    for (block, name, extent, size, flags) in [
+        (18, b"EFI".as_slice(), 19u32, 2048u32, 2),
+        (19, b"BOOT".as_slice(), 20, 2048, 2),
+        (20, b"BOOTX64.EFI;1".as_slice(), 21, payload.len() as u32, 0),
+    ] {
+        let length = 33 + name.len() + usize::from(name.len().is_multiple_of(2));
+        let record = &mut iso[block * 2048..block * 2048 + length];
+        record[0] = length as u8;
+        record[2..6].copy_from_slice(&extent.to_le_bytes());
+        record[6..10].copy_from_slice(&extent.to_be_bytes());
+        record[10..14].copy_from_slice(&size.to_le_bytes());
+        record[14..18].copy_from_slice(&size.to_be_bytes());
+        record[25] = flags;
+        record[28..32].copy_from_slice(&[1, 0, 0, 1]);
+        record[32] = name.len() as u8;
+        record[33..33 + name.len()].copy_from_slice(name);
+    }
+    iso
+}
+
+#[test]
+fn extracts_uefi_x64_loader_into_fresh_fat32() {
+    use flintusk_image::{extract_uefi_x64_to_fat32, format_fat32};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let payload: Vec<u8> = (0..513).map(|i| (i % 251) as u8).collect();
+    let mut source = tempfile::tempfile().unwrap();
+    source.write_all(&uefi_iso_fixture(&payload)).unwrap();
+    source.seek(SeekFrom::Start(123)).unwrap();
+    let capacity = MIN_SECTORS * SECTOR;
+    let mut file = fixture(capacity + 2 * SECTOR);
+    let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let root = SECTOR + u64::from(layout.first_data_sector) * SECTOR;
+
+    extract_uefi_x64_to_fat32(&mut source, &file, SECTOR, capacity).unwrap();
+
+    assert_eq!(source.stream_position().unwrap(), 123);
+    for (position, name, attributes, cluster, size) in [
+        (root, b"EFI        ", 0x10, 3u16, 0u32),
+        (root + SECTOR + 64, b"BOOT       ", 0x10, 4, 0),
+        (root + 2 * SECTOR + 64, b"BOOTX64 EFI", 0x20, 5, 513),
+    ] {
+        let mut expected = [0; 32];
+        expected[..11].copy_from_slice(name);
+        expected[11] = attributes;
+        expected[26..28].copy_from_slice(&cluster.to_le_bytes());
+        expected[28..32].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(read_at(&mut file, position, 32), expected);
+        assert_eq!(read_at(&mut file, position + 32, 32), [0; 32]);
+    }
+    assert_eq!(
+        read_at(&mut file, root + 3 * SECTOR, payload.len()),
+        payload
+    );
+    assert_eq!(
+        read_at(&mut file, root + 3 * SECTOR + 513, 511),
+        [0xa5; 511]
+    );
+    assert_extraction_bounds(&mut file, capacity);
+}
+
+#[test]
+fn rejects_missing_or_malformed_uefi_x64_paths_without_writes() {
+    use flintusk_image::{extract_uefi_x64_to_fat32, format_fat32};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let mut file = fixture(capacity + 2 * SECTOR);
+    format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let original = read_at(&mut file, 0, (capacity + 2 * SECTOR) as usize);
+    for (block, field, value, error) in [
+        (18, 33, b'X', ErrorKind::NotFound),
+        (19, 33, b'X', ErrorKind::NotFound),
+        (20, 33, b'X', ErrorKind::NotFound),
+        (18, 25, 0, ErrorKind::InvalidData),
+        (19, 25, 0, ErrorKind::InvalidData),
+        (20, 25, 2, ErrorKind::InvalidData),
+        (20, 6, 1, ErrorKind::InvalidData),
+    ] {
+        let mut iso = uefi_iso_fixture(b"loader");
+        iso[block * 2048 + field] = value;
+        let mut source = tempfile::tempfile().unwrap();
+        source.write_all(&iso).unwrap();
+        source.seek(SeekFrom::Start(123)).unwrap();
+        assert_eq!(
+            extract_uefi_x64_to_fat32(&mut source, &file, SECTOR, capacity)
+                .unwrap_err()
+                .kind(),
+            error
+        );
+        assert_eq!(source.stream_position().unwrap(), 123);
         assert!(read_at(&mut file, 0, original.len()) == original);
         assert_extraction_bounds(&mut file, capacity);
     }
