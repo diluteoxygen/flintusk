@@ -1,4 +1,5 @@
 use crate::invalid;
+use crate::wim::{WimSplitPart, plan_wim_split};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 const SECTOR: u64 = 2048;
@@ -274,6 +275,27 @@ pub fn find_windows_install_wim_extents<R: Read + Seek>(
         };
         let records = parse_directory_records(source, &directory, volume_size, true)?;
         install_wim_extents(records, volume_size)
+    })();
+    source.seek(SeekFrom::Start(position))?;
+    result
+}
+
+/// Plan split WIM parts for SOURCES/INSTALL.WIM in the primary ISO volume.
+/// Supports contiguous and multi-extent files. Source resource offsets in the
+/// plan are relative to the logical WIM stream, not the ISO image.
+/// Returns None if the path is missing. Restores the original ISO stream
+/// position on success or error, including when planning fails.
+pub fn plan_windows_install_wim_split<R: Read + Seek>(
+    source: &mut R,
+    part_size_limit: u64,
+) -> io::Result<Option<Vec<WimSplitPart>>> {
+    let position = source.stream_position()?;
+    let result = (|| {
+        let Some(extents) = find_windows_install_wim_extents(source)? else {
+            return Ok(None);
+        };
+        let mut stream = extents.reader(source)?;
+        plan_wim_split(&mut stream, part_size_limit).map(Some)
     })();
     source.seek(SeekFrom::Start(position))?;
     result

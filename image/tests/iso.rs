@@ -1461,3 +1461,143 @@ fn wim_header_spans_extent_stream_and_restores_cursor() {
     );
     assert_eq!(stream.stream_position().unwrap(), 67);
 }
+
+fn split_wim_fixture() -> Vec<u8> {
+    fn resource(bytes: &mut [u8], at: usize, flags: u8, size: u64, offset: u64) {
+        bytes[at..at + 8].copy_from_slice(&(size | (u64::from(flags) << 56)).to_le_bytes());
+        bytes[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
+        bytes[at + 16..at + 24].copy_from_slice(&size.to_le_bytes());
+    }
+
+    let mut bytes = vec![0; 2128];
+    bytes[..8].copy_from_slice(b"MSWIM\0\0\0");
+    bytes[8..12].copy_from_slice(&208u32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&0x10d00u32.to_le_bytes());
+    bytes[40..42].copy_from_slice(&1u16.to_le_bytes());
+    bytes[42..44].copy_from_slice(&1u16.to_le_bytes());
+    bytes[44..48].copy_from_slice(&1u32.to_le_bytes());
+    resource(&mut bytes, 48, 2, 100, 2028);
+    resource(&mut bytes, 72, 0, 8, 238);
+    // The first lookup record straddles the logical sector boundary at 2048.
+    resource(&mut bytes, 2028, 0, 20, 208);
+    resource(&mut bytes, 2078, 2, 10, 228);
+    bytes[2052..2054].copy_from_slice(&1u16.to_le_bytes());
+    bytes[2102..2104].copy_from_slice(&1u16.to_le_bytes());
+    bytes
+}
+
+fn split_iso_fixture(wim: &[u8], fragmented: bool) -> Vec<u8> {
+    let name = b"INSTALL.WIM;1";
+    let entries = if fragmented {
+        vec![
+            record(name, 26, SECTOR as u32, 128),
+            record(name, 22, (wim.len() - SECTOR) as u32, 0),
+        ]
+    } else {
+        vec![record(name, 22, wim.len() as u32, 0)]
+    };
+    let mut bytes = windows_fixture(&[record(b"SOURCES", 20, 2048, 2)], &entries);
+    bytes.resize(28 * SECTOR, 0xee);
+    both32(&mut bytes[16 * SECTOR + 80..16 * SECTOR + 88], 28);
+    if fragmented {
+        bytes[26 * SECTOR..27 * SECTOR].copy_from_slice(&wim[..SECTOR]);
+        bytes[22 * SECTOR..22 * SECTOR + wim.len() - SECTOR].copy_from_slice(&wim[SECTOR..]);
+    } else {
+        bytes[22 * SECTOR..22 * SECTOR + wim.len()].copy_from_slice(wim);
+    }
+    bytes
+}
+
+fn install_split_result(
+    bytes: &[u8],
+    limit: u64,
+) -> std::io::Result<Option<Vec<flintusk_image::WimSplitPart>>> {
+    let mut fixture = tempfile::NamedTempFile::new().unwrap();
+    fixture.write_all(bytes).unwrap();
+    let mut source = File::open(fixture.path()).unwrap();
+    let position = bytes.len() as u64 + 123;
+    source.seek(SeekFrom::Start(position)).unwrap();
+    let result = flintusk_image::plan_windows_install_wim_split(&mut source, limit);
+    assert_eq!(source.stream_position().unwrap(), position);
+    result
+}
+
+#[test]
+fn install_wim_split_layout_matches_across_extent_boundaries() {
+    let wim = split_wim_fixture();
+    let contiguous = split_iso_fixture(&wim, false);
+    let fragmented = split_iso_fixture(&wim, true);
+    for (limit, sizes) in [
+        (346, &[346][..]),
+        (345, &[276, 286][..]),
+        (286, &[276, 286][..]),
+    ] {
+        let expected = flintusk_image::plan_wim_split(&mut file(&wim), limit).unwrap();
+        assert_eq!(
+            expected
+                .iter()
+                .map(|part| part.size_bytes)
+                .collect::<Vec<_>>(),
+            sizes
+        );
+        assert_eq!(expected[0].resources[0].lookup_index, 1);
+        assert_eq!(expected[0].resources[0].resource.offset, 228);
+        for bytes in [&contiguous, &fragmented] {
+            assert_eq!(
+                install_split_result(bytes, limit).unwrap(),
+                Some(expected.clone())
+            );
+        }
+    }
+    for bytes in [&contiguous, &fragmented] {
+        assert_eq!(
+            install_split_result(bytes, 285).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+}
+
+#[test]
+fn install_wim_split_missing_path() {
+    let sources = record(b"SOURCES", 20, 2048, 2);
+    for bytes in [
+        windows_fixture(&[], &[]),
+        windows_fixture(&[sources], &[record(b"BOOT.WIM;1", 22, 16, 0)]),
+    ] {
+        assert_eq!(install_split_result(&bytes, 346).unwrap(), None);
+    }
+}
+
+#[test]
+fn install_wim_split_rejects_malformed_input() {
+    use std::io::ErrorKind::InvalidData;
+    let valid = split_wim_fixture();
+    for (offset, value) in [(0, b'X'), (2052, 2), (2035, 0x80), (2037, 0xff)] {
+        let mut wim = valid.clone();
+        wim[offset] = value;
+        for fragmented in [false, true] {
+            assert_eq!(
+                install_split_result(&split_iso_fixture(&wim, fragmented), 346)
+                    .unwrap_err()
+                    .kind(),
+                InvalidData
+            );
+        }
+    }
+    let mut bytes = split_iso_fixture(&valid, true);
+    // Remove the final extent record, leaving an unterminated section chain.
+    let final_record = 20 * SECTOR + 68 + record(b"INSTALL.WIM;1", 26, 2048, 128).len();
+    bytes[final_record..21 * SECTOR].fill(0);
+    assert_eq!(
+        install_split_result(&bytes, 346).unwrap_err().kind(),
+        InvalidData
+    );
+    let empty = windows_fixture(
+        &[record(b"SOURCES", 20, 2048, 2)],
+        &[record(b"INSTALL.WIM;1", 22, 0, 0)],
+    );
+    assert_eq!(
+        install_split_result(&empty, 346).unwrap_err().kind(),
+        InvalidData
+    );
+}
