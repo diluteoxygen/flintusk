@@ -1079,6 +1079,56 @@ mod tests {
     }
 
     #[test]
+    fn plans_wim_split_across_iso_extents() {
+        let mut bytes = lookup_fixture();
+        resource(&mut bytes, 96, 2, 12, 256, 12);
+        let mut contiguous = fixture(&bytes, 2128);
+        let mut file = extent_fixture(&bytes);
+        file.rewind().unwrap();
+        let mut before = Vec::new();
+        file.read_to_end(&mut before).unwrap();
+        let mut extents = lookup_extents();
+
+        for (limit, sizes) in [(336, vec![336]), (335, vec![278, 274])] {
+            let expected = plan_wim_split(&mut contiguous, limit).unwrap();
+            assert_eq!(contiguous.stream_position().unwrap(), 17);
+            assert_eq!(
+                expected
+                    .iter()
+                    .map(|part| part.size_bytes)
+                    .collect::<Vec<_>>(),
+                sizes
+            );
+            {
+                let mut reader = extents.reader(&mut file).unwrap();
+                reader.seek(SeekFrom::Start(2047)).unwrap();
+                assert_eq!(plan_wim_split(&mut reader, limit).unwrap(), expected);
+                assert_eq!(reader.stream_position().unwrap(), 2047);
+            }
+            file.rewind().unwrap();
+            let mut after = Vec::new();
+            file.read_to_end(&mut after).unwrap();
+            assert_eq!(after, before);
+        }
+
+        extents.extents.last_mut().unwrap().size_bytes -= 1;
+        extents.size_bytes -= 1;
+        {
+            let mut reader = extents.reader(&mut file).unwrap();
+            reader.seek(SeekFrom::Start(2047)).unwrap();
+            assert_eq!(
+                plan_wim_split(&mut reader, 336).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(reader.stream_position().unwrap(), 2047);
+        }
+        file.rewind().unwrap();
+        let mut after = Vec::new();
+        file.read_to_end(&mut after).unwrap();
+        assert_eq!(after, before);
+    }
+
+    #[test]
     fn rejects_lookup_resource_outside_logical_extent_stream() {
         let mut bytes = lookup_fixture();
         resource(&mut bytes, 2078, 4, 8, 4096, 32);
