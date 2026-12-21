@@ -782,7 +782,15 @@ fn extracts_iso_files_into_fat32_root() {
         assert_eq!(read_at(&mut file, root, 512), expected_directory);
         let data = root + u64::from(next - 2) * SECTOR;
         assert_eq!(read_at(&mut file, data, size), payload);
-        assert_eq!(read_at(&mut file, data + size as u64, 512), vec![0xa5; 512]);
+        let padding = size.next_multiple_of(512) - size;
+        assert_eq!(
+            read_at(&mut file, data + size as u64, padding),
+            vec![0; padding]
+        );
+        assert_eq!(
+            read_at(&mut file, data + size as u64 + padding as u64, 512),
+            vec![0xa5; 512]
+        );
         for fat in [32, 32 + u64::from(layout.sectors_per_fat)] {
             for cluster in next..next + count {
                 let link = if cluster + 1 == next + count {
@@ -1636,7 +1644,7 @@ fn extracts_iso_file_into_nested_fat32_directory() {
     assert_eq!(read_at(&mut file, root + 3 * SECTOR, 513), payload);
     assert_eq!(
         read_at(&mut file, root + 3 * SECTOR + 513, 511),
-        vec![0xa5; 511]
+        vec![0; 511]
     );
 
     let orphan = allocate_fat32(&file, SECTOR, capacity, SECTOR)
@@ -1728,10 +1736,7 @@ fn extracts_uefi_x64_loader_into_fresh_fat32() {
         read_at(&mut file, root + 3 * SECTOR, payload.len()),
         payload
     );
-    assert_eq!(
-        read_at(&mut file, root + 3 * SECTOR + 513, 511),
-        [0xa5; 511]
-    );
+    assert_eq!(read_at(&mut file, root + 3 * SECTOR + 513, 511), [0; 511]);
     assert_extraction_bounds(&mut file, capacity);
 }
 
@@ -1857,7 +1862,7 @@ fn assert_exact_uefi_x64_capacity(payload_len: usize, free_clusters: u32) {
     let slack = (free_clusters - 2) as usize * SECTOR as usize - payload_len;
     assert_eq!(
         read_at(&mut file, data(loader) + payload_len as u64, slack),
-        vec![0xa5; slack]
+        vec![0; slack]
     );
 
     let last_cluster = layout.cluster_count + 1;
@@ -2042,7 +2047,9 @@ fn rejects_empty_uefi_x64_loader_without_writes() {
 
 #[test]
 fn propagates_uefi_x64_loader_read_failure() {
-    use flintusk_image::{extract_uefi_x64_to_fat32, find_uefi_x64, format_fat32};
+    use flintusk_image::{
+        extract_iso_file_to_fat32_directory, extract_uefi_x64_to_fat32, find_uefi_x64, format_fat32,
+    };
     use std::io::{self, Read, Seek, SeekFrom, Write};
 
     struct FailingSource {
@@ -2132,5 +2139,56 @@ fn propagates_uefi_x64_loader_read_failure() {
     assert_eq!(error.kind(), ErrorKind::Other);
     assert_eq!(error.to_string(), "injected loader read failure");
     assert_eq!(source.stream_position().unwrap(), 123);
+    assert_extraction_bounds(&mut file, capacity);
+
+    let replacement = vec![0x42; 123];
+    let (mut retry, entry) = extraction_source(&replacement);
+    let ancestors = read_at(&mut file, root, 1024);
+    let mut expected_boot = read_at(&mut file, root + 2 * SECTOR, 512);
+    let data = root + 3 * SECTOR;
+    assert_eq!(read_at(&mut file, data, copied), payload[..copied]);
+    extract_iso_file_to_fat32_directory(
+        &mut retry,
+        &entry,
+        &file,
+        SECTOR,
+        capacity,
+        4,
+        "BOOTX64.EFI",
+    )
+    .unwrap();
+    assert_eq!(retry.stream_position().unwrap(), 123);
+    let record = &mut expected_boot[64..96];
+    record[..11].copy_from_slice(b"BOOTX64 EFI");
+    record[11] = 0x20;
+    record[26..28].copy_from_slice(&5u16.to_le_bytes());
+    record[28..32].copy_from_slice(&(replacement.len() as u32).to_le_bytes());
+    assert_eq!(read_at(&mut file, root, 1024), ancestors);
+    assert_eq!(read_at(&mut file, root + 2 * SECTOR, 512), expected_boot);
+    assert_eq!(read_at(&mut file, data, replacement.len()), replacement);
+    assert_eq!(
+        read_at(
+            &mut file,
+            data + replacement.len() as u64,
+            512 - replacement.len()
+        ),
+        vec![0; 512 - replacement.len()]
+    );
+    assert_eq!(read_at(&mut file, data + SECTOR, 512), payload[512..1024]);
+
+    let mut expected_fat = fat;
+    expected_fat[20..24].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+    for position in [fat_start, fat_start + fat_size] {
+        assert_eq!(
+            read_at(&mut file, position, fat_size as usize),
+            expected_fat
+        );
+    }
+    let mut expected_info = info;
+    expected_info[488..492].copy_from_slice(&(layout.cluster_count - 4).to_le_bytes());
+    expected_info[492..496].copy_from_slice(&6u32.to_le_bytes());
+    for position in [2 * SECTOR, 8 * SECTOR] {
+        assert_eq!(read_at(&mut file, position, 512), expected_info);
+    }
     assert_extraction_bounds(&mut file, capacity);
 }

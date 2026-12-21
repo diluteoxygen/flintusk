@@ -679,6 +679,7 @@ fn directory_entry_slot(directory: &[u8], name: &[u8; 11], first: u32) -> io::Re
 /// destination, whose contents, length and access flags must be exclusively
 /// controlled. The directory entry is written only after copying succeeds.
 /// A failed copy may leave data in free clusters, but does not reserve them.
+/// Successful extraction zeros unused bytes in the final allocated cluster.
 /// Reformat before continuing after a metadata write error.
 pub fn extract_iso_file_to_fat32<R: Read + Seek>(
     source: &mut R,
@@ -734,6 +735,11 @@ pub fn extract_iso_file_to_fat32_directory<R: Read + Seek>(
         let data_offset = root + u64::from(allocated_end - 2) * cluster_bytes;
         let mut writer = Fat32DataWriter::new(file, data_offset, entry.size_bytes)?;
         copy_iso_file(source, entry, &mut writer)?;
+        let padding = entry.size_bytes.next_multiple_of(cluster_bytes) - entry.size_bytes;
+        if padding != 0 {
+            let mut position = data_offset + entry.size_bytes;
+            write_all_at(file, &[0; 32 * 1024][..padding as usize], &mut position)?;
+        }
     } else {
         copy_iso_file(source, entry, &mut io::sink())?;
     }
