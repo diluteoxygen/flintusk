@@ -1,4 +1,4 @@
-use crate::iso::{IsoEntry, copy_iso_file, find_uefi_x64};
+use crate::iso::{IsoEntry, copy_iso_file, find_uefi_x64, find_windows_boot_wim};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
@@ -817,6 +817,59 @@ pub fn extract_uefi_x64_to_fat32<R: Read + Seek>(
     extract_iso_file_to_fat32_directory(source, &entry, file, offset, capacity, boot, "BOOTX64.EFI")
 }
 
+/// Extract SOURCES/BOOT.WIM from an ISO into a formatted FAT32 partition,
+/// reusing a valid existing SOURCES directory or creating it if missing.
+/// Missing ISO paths return NotFound. Malformed paths, empty files and
+/// insufficient cluster capacity are rejected before modifying the destination.
+/// The source cursor is restored on success or error. Source stability,
+/// exclusive destination access, and write error handling follow
+/// extract_iso_file_to_fat32.
+pub fn extract_windows_boot_wim_to_fat32<R: Read + Seek>(
+    source: &mut R,
+    file: &File,
+    offset: u64,
+    capacity: u64,
+) -> io::Result<()> {
+    let entry = find_windows_boot_wim(source)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ISO has no Windows boot.wim"))?;
+    if entry.size_bytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty Windows boot.wim",
+        ));
+    }
+    let (layout, hidden_sectors) = checked_partition(file, offset, capacity)?;
+    let free = allocation_metadata(file, offset, layout, hidden_sectors)?;
+    let cluster_bytes = u64::from(layout.sectors_per_cluster) * SECTOR_SIZE;
+    let allocated_end = layout.cluster_count + 2 - free;
+    validate_directory_tree(file, offset, layout, allocated_end, 2)?;
+    let root = offset + u64::from(layout.first_data_sector) * SECTOR_SIZE;
+    let mut buffer = [0; 32 * 1024];
+    let directory = &mut buffer[..cluster_bytes as usize];
+    read_exact_at(file, directory, root)?;
+    let sources = existing_directory(directory, b"SOURCES    ")?;
+    if let Some(sources) = sources {
+        read_exact_at(
+            file,
+            directory,
+            root + u64::from(sources - 2) * cluster_bytes,
+        )?;
+        directory_entry_slot(directory, b"BOOT    WIM", 0)?;
+    }
+    let required = u64::from(sources.is_none()) + entry.size_bytes.div_ceil(cluster_bytes);
+    if required > u64::from(free) {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "insufficient FAT32 clusters",
+        ));
+    }
+    let sources = match sources {
+        Some(cluster) => cluster,
+        None => create_fat32_directory(file, offset, capacity, 2, "SOURCES")?,
+    };
+    extract_iso_file_to_fat32_directory(source, &entry, file, offset, capacity, sources, "BOOT.WIM")
+}
+
 fn existing_directory(directory: &[u8], name: &[u8; 11]) -> io::Result<Option<u32>> {
     let mut found = None;
     for entry in directory.chunks_exact(32).take_while(|entry| entry[0] != 0) {
@@ -826,7 +879,7 @@ fn existing_directory(directory: &[u8], name: &[u8; 11]) -> io::Result<Option<u3
         if found.is_some() || entry[11] != 0x10 || entry[28..32] != [0; 4] {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid or ambiguous FAT32 UEFI directory",
+                "invalid or ambiguous FAT32 directory",
             ));
         }
         found = Some(entry_cluster(entry));
