@@ -688,6 +688,21 @@ pub fn extract_iso_file_to_fat32<R: Read + Seek>(
     capacity: u64,
     name: &str,
 ) -> io::Result<()> {
+    extract_iso_file_to_fat32_directory(source, entry, file, offset, capacity, 2, name)
+}
+
+/// Extract an ISO file into a root-reachable single-cluster FAT32 directory.
+/// Parent cluster 2 denotes the root. Source, exclusive access, and error
+/// handling requirements follow extract_iso_file_to_fat32.
+pub fn extract_iso_file_to_fat32_directory<R: Read + Seek>(
+    source: &mut R,
+    entry: &IsoEntry,
+    file: &File,
+    offset: u64,
+    capacity: u64,
+    parent: u32,
+    name: &str,
+) -> io::Result<()> {
     let encoded_name = short_name(name)?;
     if entry.is_dir || entry.size_bytes > u64::from(u32::MAX) {
         return Err(io::Error::new(
@@ -698,11 +713,13 @@ pub fn extract_iso_file_to_fat32<R: Read + Seek>(
     let (layout, hidden_sectors) = checked_partition(file, offset, capacity)?;
     let free = allocation_metadata(file, offset, layout, hidden_sectors)?;
     let allocated_end = layout.cluster_count + 2 - free;
-    validate_directory_tree(file, offset, layout, allocated_end, 2)?;
+    validate_directory_tree(file, offset, layout, allocated_end, parent)?;
     let root = offset + u64::from(layout.first_data_sector) * SECTOR_SIZE;
+    let cluster_bytes = u64::from(layout.sectors_per_cluster) * SECTOR_SIZE;
+    let position = root + u64::from(parent - 2) * cluster_bytes;
     let mut directory = [0; 32 * 1024];
-    let directory = &mut directory[..usize::from(layout.sectors_per_cluster) * 512];
-    read_exact_at(file, directory, root)?;
+    let directory = &mut directory[..cluster_bytes as usize];
+    read_exact_at(file, directory, position)?;
     directory_entry_slot(directory, &encoded_name, 0)?;
 
     let allocation = allocate_fat32(file, offset, capacity, entry.size_bytes)?;
@@ -712,7 +729,15 @@ pub fn extract_iso_file_to_fat32<R: Read + Seek>(
     } else {
         copy_iso_file(source, entry, &mut io::sink())?;
     }
-    create_fat32_root_entry(file, offset, capacity, name, allocation, entry.size_bytes)
+    create_fat32_entry(
+        file,
+        offset,
+        capacity,
+        parent,
+        name,
+        allocation,
+        entry.size_bytes,
+    )
 }
 
 fn short_name(name: &str) -> io::Result<[u8; 11]> {

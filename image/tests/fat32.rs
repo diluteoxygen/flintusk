@@ -1591,3 +1591,100 @@ fn nested_file_rejects_cross_linked_allocations() {
     }
     assert_eq!(file.metadata().unwrap().len(), size);
 }
+
+#[test]
+fn extracts_iso_file_into_nested_fat32_directory() {
+    use flintusk_image::{
+        allocate_fat32, create_fat32_directory, extract_iso_file_to_fat32_directory, find_uefi_x64,
+        format_fat32,
+    };
+    use std::io::{Seek, SeekFrom, Write};
+
+    let payload: Vec<u8> = (0..513).map(|i| (i % 251) as u8).collect();
+    let mut data = vec![0; 2 * 2048];
+    data.extend_from_slice(&payload);
+    let (mut iso, _) = iso_fixture(&data);
+    for (block, name, extent, size, flags) in [
+        (18, b"EFI".as_slice(), 19u32, 2048u32, 2),
+        (19, b"BOOT".as_slice(), 20, 2048, 2),
+        (20, b"BOOTX64.EFI;1".as_slice(), 21, payload.len() as u32, 0),
+    ] {
+        let length = 33 + name.len() + usize::from(name.len().is_multiple_of(2));
+        let record = &mut iso[block * 2048..block * 2048 + length];
+        record[0] = length as u8;
+        record[2..6].copy_from_slice(&extent.to_le_bytes());
+        record[6..10].copy_from_slice(&extent.to_be_bytes());
+        record[10..14].copy_from_slice(&size.to_le_bytes());
+        record[14..18].copy_from_slice(&size.to_be_bytes());
+        record[25] = flags;
+        record[28..32].copy_from_slice(&[1, 0, 0, 1]);
+        record[32] = name.len() as u8;
+        record[33..33 + name.len()].copy_from_slice(name);
+    }
+    let mut source = tempfile::tempfile().unwrap();
+    source.write_all(&iso).unwrap();
+    source.seek(SeekFrom::Start(123)).unwrap();
+    let entry = find_uefi_x64(&mut source).unwrap().unwrap();
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let mut file = fixture(capacity + 2 * SECTOR);
+    let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let root = SECTOR + u64::from(layout.first_data_sector) * SECTOR;
+    let efi = create_fat32_directory(&file, SECTOR, capacity, 2, "EFI").unwrap();
+    let boot = create_fat32_directory(&file, SECTOR, capacity, efi, "BOOT").unwrap();
+    let ancestors = read_at(&mut file, root, 1024);
+    let mut expected_boot = read_at(&mut file, root + 2 * SECTOR, 512);
+    extract_iso_file_to_fat32_directory(
+        &mut source,
+        &entry,
+        &file,
+        SECTOR,
+        capacity,
+        boot,
+        "BOOTX64.EFI",
+    )
+    .unwrap();
+    assert_eq!(source.stream_position().unwrap(), 123);
+    let record = &mut expected_boot[64..96];
+    record[..11].copy_from_slice(b"BOOTX64 EFI");
+    record[11] = 0x20;
+    record[26..28].copy_from_slice(&5u16.to_le_bytes());
+    record[28..32].copy_from_slice(&513u32.to_le_bytes());
+    assert_eq!(read_at(&mut file, root, 1024), ancestors);
+    assert_eq!(read_at(&mut file, root + 2 * SECTOR, 512), expected_boot);
+    assert_eq!(read_at(&mut file, root + 3 * SECTOR, 513), payload);
+    assert_eq!(
+        read_at(&mut file, root + 3 * SECTOR + 513, 511),
+        vec![0xa5; 511]
+    );
+
+    let orphan = allocate_fat32(&file, SECTOR, capacity, SECTOR)
+        .unwrap()
+        .unwrap();
+    let original = read_at(&mut file, 0, (capacity + 2 * SECTOR) as usize);
+    for (parent, name, error) in [
+        (boot, "BOOTX64.EFI", ErrorKind::AlreadyExists),
+        (efi, "BOOT", ErrorKind::AlreadyExists),
+        (orphan.first_cluster, "NEW", ErrorKind::InvalidInput),
+        (5, "NEW", ErrorKind::InvalidInput),
+        (0, "NEW", ErrorKind::InvalidInput),
+        (orphan.first_cluster + 1, "NEW", ErrorKind::InvalidInput),
+    ] {
+        assert_eq!(
+            extract_iso_file_to_fat32_directory(
+                &mut source,
+                &entry,
+                &file,
+                SECTOR,
+                capacity,
+                parent,
+                name,
+            )
+            .unwrap_err()
+            .kind(),
+            error
+        );
+        assert!(read_at(&mut file, 0, original.len()) == original);
+        assert_extraction_bounds(&mut file, capacity);
+    }
+}
