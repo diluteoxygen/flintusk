@@ -198,6 +198,8 @@ pub struct WimResourcePlacement {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WimSplitPart {
+    pub part_number: u16,
+    pub total_parts: u16,
     pub flags: u32,
     pub size_bytes: u64,
     pub resources: Vec<WimResourcePlacement>,
@@ -230,7 +232,8 @@ struct PartPlacement {
 /// descriptor and index. Multipart plans clear both header fields while
 /// retaining the image metadata records in part one. Multipart headers set
 /// the spanned flag; single-part headers retain the source flags.
-/// Part numbers are implicit (one-based), and lookup indices are zero-based.
+/// Part numbers are one-based, with at most 65,535 parts. Lookup indices
+/// are zero-based.
 /// Restores the original stream position on success or error.
 pub fn plan_wim_split<R: Read + Seek>(
     source: &mut R,
@@ -346,15 +349,17 @@ fn plan_split<R: Read + Seek>(
             .ok_or_else(|| invalid("WIM part size overflows"))?;
         part.resources.push(placement);
     }
-    let single_part = parts.len() == 1;
+    let total_parts = u16::try_from(parts.len()).map_err(|_| invalid("too many WIM parts"))?;
     parts
         .into_iter()
-        .map(|part| {
+        .zip(1..=total_parts)
+        .map(|(part, part_number)| {
             layout_part(
                 &header,
                 part.resources,
                 part_size(part.covered_bytes)?,
-                single_part,
+                part_number,
+                total_parts,
                 limit,
                 integrity,
             )
@@ -366,10 +371,12 @@ fn layout_part(
     header: &WimHeader,
     mut resources: Vec<WimResourcePlacement>,
     budget: u64,
-    single_part: bool,
+    part_number: u16,
+    total_parts: u16,
     limit: u64,
     integrity: bool,
 ) -> io::Result<WimSplitPart> {
+    let single_part = total_parts == 1;
     let mut offset = HEADER_SIZE as u64;
     let mut boot_metadata = EMPTY_RESOURCE;
     let mut place = |resource: WimResource| -> io::Result<WimResource> {
@@ -432,6 +439,8 @@ fn layout_part(
         ));
     }
     Ok(WimSplitPart {
+        part_number,
+        total_parts,
         flags: if single_part {
             header.flags
         } else {
@@ -862,6 +871,48 @@ mod tests {
             let mut after = Vec::new();
             file.read_to_end(&mut after).unwrap();
             assert!(after == before);
+        }
+    }
+
+    #[test]
+    fn split_part_numbering() {
+        for integrity in [false, true] {
+            let extra = if integrity { 32 } else { 0 };
+            let mut file = split_fixture(&[(0, 1); 3]);
+            for (limit, count) in [(361 + extra, 1u16), (259 + extra, 3)] {
+                let parts = plan_wim_split_with_budget(&mut file, limit, integrity).unwrap();
+                assert_eq!(parts.len(), usize::from(count));
+                for (part, number) in parts.iter().zip(1..=count) {
+                    assert_eq!(part.part_number, number);
+                    assert_eq!(part.total_parts, count);
+                    assert_eq!(part.size_bytes, limit);
+                }
+                assert_eq!(file.stream_position().unwrap(), 17);
+            }
+        }
+    }
+
+    #[test]
+    fn split_part_numbering_boundary() {
+        let mut records = vec![(0, 1); usize::from(u16::MAX)];
+        let mut file = split_fixture(&records);
+        records.push((0, 1));
+        let mut overflow = split_fixture(&records);
+        for integrity in [false, true] {
+            let limit = if integrity { 291 } else { 259 };
+            let parts = plan_wim_split_with_budget(&mut file, limit, integrity).unwrap();
+            assert_eq!(parts.len(), usize::from(u16::MAX));
+            for (part, number) in parts.iter().zip(1..=u16::MAX) {
+                assert_eq!(part.part_number, number);
+                assert_eq!(part.total_parts, u16::MAX);
+                assert_eq!(part.size_bytes, limit);
+                assert_eq!(part.resources.len(), 1);
+            }
+            assert_eq!(file.stream_position().unwrap(), 17);
+            let error = plan_wim_split_with_budget(&mut overflow, limit, integrity).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "too many WIM parts");
+            assert_eq!(overflow.stream_position().unwrap(), 17);
         }
     }
 
@@ -1632,10 +1683,10 @@ mod tests {
             },
             destination_offset: 0,
         }];
-        assert!(layout_part(&header, resources.clone(), u64::MAX, true, u64::MAX, false).is_err());
+        assert!(layout_part(&header, resources.clone(), u64::MAX, 1, 1, u64::MAX, false).is_err());
         resources[0].resource.stored_size = 1;
-        assert!(layout_part(&header, resources.clone(), 258, true, 259, false).is_err());
-        assert!(layout_part(&header, resources, 259, true, 258, false).is_err());
+        assert!(layout_part(&header, resources.clone(), 258, 1, 1, 259, false).is_err());
+        assert!(layout_part(&header, resources, 259, 1, 1, 258, false).is_err());
     }
 
     #[test]
