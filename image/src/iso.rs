@@ -145,10 +145,26 @@ pub fn read_iso_directory<R: Read + Seek>(
 /// records, ambiguous path components, or unexpected entry types. Uses bounded
 /// directory reads and restores the original stream position on success or error.
 pub fn find_uefi_x64<R: Read + Seek>(source: &mut R) -> io::Result<Option<IsoEntry>> {
+    find_iso_path(source, &["EFI", "BOOT"], "BOOTX64.EFI")
+}
+
+/// Find SOURCES/BOOT.WIM (optionally suffixed with ;1) in the primary ISO volume.
+/// Returns None if a path component is missing, or InvalidData for malformed
+/// records, ambiguous path components, or unexpected entry types. Uses bounded
+/// directory reads and restores the original stream position on success or error.
+pub fn find_windows_boot_wim<R: Read + Seek>(source: &mut R) -> io::Result<Option<IsoEntry>> {
+    find_iso_path(source, &["SOURCES"], "BOOT.WIM")
+}
+
+fn find_iso_path<R: Read + Seek>(
+    source: &mut R,
+    directories: &[&str],
+    filename: &str,
+) -> io::Result<Option<IsoEntry>> {
     let position = source.stream_position()?;
     let result = (|| {
         let (volume_size, mut directory) = parse_volume(source)?;
-        for name in ["EFI", "BOOT"] {
+        for &name in directories {
             let entries = parse_directory(source, &directory, volume_size)?;
             let Some(entry) = unique_entry(entries, |entry| entry.name == name)? else {
                 return Ok(None);
@@ -157,7 +173,7 @@ pub fn find_uefi_x64<R: Read + Seek>(source: &mut R) -> io::Result<Option<IsoEnt
         }
         let entries = parse_directory(source, &directory, volume_size)?;
         let entry = unique_entry(entries, |entry| {
-            matches!(entry.name.as_str(), "BOOTX64.EFI" | "BOOTX64.EFI;1")
+            entry.name == filename || entry.name.strip_suffix(";1") == Some(filename)
         })?;
         if entry.as_ref().is_some_and(|entry| entry.is_dir) {
             return Err(invalid("expected an ISO file"));
@@ -175,7 +191,7 @@ fn unique_entry(
     let mut matching = entries.into_iter().filter(matches);
     let entry = matching.next();
     if matching.next().is_some() {
-        return Err(invalid("ambiguous UEFI path component"));
+        return Err(invalid("ambiguous ISO path component"));
     }
     Ok(entry)
 }

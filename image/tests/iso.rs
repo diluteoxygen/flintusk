@@ -932,3 +932,117 @@ fn copy_propagates_destination_errors_and_restores_position() {
         assert_eq!(source.stream_position().unwrap(), 123);
     }
 }
+
+fn windows_fixture(sources: &[Vec<u8>], files: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = root_fixture();
+    bytes[18 * SECTOR + 68..].fill(0);
+    let mut offset = 18 * SECTOR + 68;
+    for entry in sources {
+        bytes[offset..offset + entry.len()].copy_from_slice(entry);
+        offset += entry.len();
+    }
+    let mut offset = 20 * SECTOR;
+    for entry in [record(&[0], 20, 2048, 2), record(&[1], 18, 4096, 2)]
+        .iter()
+        .chain(files)
+    {
+        bytes[offset..offset + entry.len()].copy_from_slice(entry);
+        offset += entry.len();
+    }
+    bytes
+}
+
+fn windows_result(bytes: &[u8]) -> Result<Option<flintusk_image::IsoEntry>, std::io::ErrorKind> {
+    let mut source = file(bytes);
+    let position = bytes.len() as u64 + 123;
+    source.seek(SeekFrom::Start(position)).unwrap();
+    let result = flintusk_image::find_windows_boot_wim(&mut source);
+    assert_eq!(source.stream_position().unwrap(), position);
+    result.map_err(|err| err.kind())
+}
+
+#[test]
+fn windows_boot_wim_exact_extent() {
+    use flintusk_image::IsoEntry;
+    let sources = record(b"SOURCES", 20, 2048, 2);
+    for name in ["BOOT.WIM", "BOOT.WIM;1"] {
+        let bytes = windows_fixture(
+            std::slice::from_ref(&sources),
+            &[record(name.as_bytes(), 22, 4095, 0)],
+        );
+        assert_eq!(
+            windows_result(&bytes),
+            Ok(Some(IsoEntry {
+                name: name.into(),
+                offset_bytes: 22 * 2048,
+                size_bytes: 4095,
+                is_dir: false,
+            }))
+        );
+    }
+}
+
+#[test]
+fn windows_boot_wim_missing_path() {
+    let sources = record(b"SOURCES", 20, 2048, 2);
+    let boot = record(b"BOOT.WIM;1", 22, 4095, 0);
+    assert_eq!(windows_result(&windows_fixture(&[], &[boot])), Ok(None));
+    for name in [b"INSTALL.WIM;1".as_slice(), b"BOOT.WIM;2", b"BOOT.WIM.BAK"] {
+        let bytes = windows_fixture(std::slice::from_ref(&sources), &[record(name, 22, 4095, 0)]);
+        assert_eq!(windows_result(&bytes), Ok(None));
+    }
+    assert_eq!(windows_result(&windows_fixture(&[sources], &[])), Ok(None));
+}
+
+#[test]
+fn windows_boot_wim_rejects_malformed_extents_and_types() {
+    use std::io::ErrorKind::InvalidData;
+    let sources = record(b"SOURCES", 20, 2048, 2);
+    let boot = record(b"BOOT.WIM;1", 22, 4095, 0);
+    for entry in [
+        record(b"SOURCES", 24, 2048, 2),
+        record(b"SOURCES", 20, 0, 2),
+        record(b"SOURCES", 20, 2048, 0),
+    ] {
+        assert_eq!(
+            windows_result(&windows_fixture(&[entry], std::slice::from_ref(&boot))),
+            Err(InvalidData)
+        );
+    }
+    for entry in [
+        record(b"BOOT.WIM;1", 24, 1, 0),
+        record(b"BOOT.WIM;1", 22, 4097, 0),
+        record(b"BOOT.WIM;1", 22, 2048, 2),
+        record(b"BOOT.WIM;1", 22, 4095, 128),
+    ] {
+        assert_eq!(
+            windows_result(&windows_fixture(std::slice::from_ref(&sources), &[entry])),
+            Err(InvalidData)
+        );
+    }
+    let bytes = windows_fixture(&[sources], &[boot]);
+    assert_eq!(windows_result(&bytes[..bytes.len() - 1]), Err(InvalidData));
+}
+
+#[test]
+fn windows_boot_wim_rejects_ambiguous_paths() {
+    use std::io::ErrorKind::InvalidData;
+    let sources = record(b"SOURCES", 20, 2048, 2);
+    let boot = record(b"BOOT.WIM;1", 22, 4095, 0);
+    assert_eq!(
+        windows_result(&windows_fixture(
+            &[sources.clone(), sources.clone()],
+            std::slice::from_ref(&boot),
+        )),
+        Err(InvalidData)
+    );
+    for name in [b"BOOT.WIM;1".as_slice(), b"BOOT.WIM"] {
+        assert_eq!(
+            windows_result(&windows_fixture(
+                std::slice::from_ref(&sources),
+                &[boot.clone(), record(name, 22, 4095, 0)],
+            )),
+            Err(InvalidData)
+        );
+    }
+}
