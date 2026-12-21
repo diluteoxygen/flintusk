@@ -75,6 +75,18 @@ pub fn validate_wim_integrity_table<R: Read + Seek>(source: &mut R) -> io::Resul
     result
 }
 
+fn integrity_table_size(covered: u64, chunk_size: u32) -> io::Result<u32> {
+    if chunk_size == 0 {
+        return Err(invalid("zero WIM integrity chunk size"));
+    }
+    let count = covered.div_ceil(u64::from(chunk_size));
+    u32::try_from(count)
+        .ok()
+        .and_then(|count| count.checked_mul(20))
+        .and_then(|size| size.checked_add(12))
+        .ok_or_else(|| invalid("WIM integrity table length overflows"))
+}
+
 fn validate_integrity<R: Read + Seek>(source: &mut R, header: &WimHeader) -> io::Result<()> {
     let table = header.integrity;
     if table == EMPTY_RESOURCE {
@@ -111,17 +123,11 @@ fn validate_integrity<R: Read + Seek>(source: &mut R, header: &WimHeader) -> io:
     let length = u32::from_le_bytes(bytes[..4].try_into().unwrap());
     let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     let chunk_size = u32::from_le_bytes(bytes[8..].try_into().unwrap());
-    if chunk_size == 0 {
-        return Err(invalid("zero WIM integrity chunk size"));
-    }
-    let expected_length = count
-        .checked_mul(20)
-        .and_then(|size| size.checked_add(12))
-        .ok_or_else(|| invalid("WIM integrity table length overflows"))?;
+    let expected_length = integrity_table_size(covered, chunk_size)?;
     if length != expected_length || u64::from(length) != table.stored_size {
         return Err(invalid("inconsistent WIM integrity table length"));
     }
-    if covered.div_ceil(u64::from(chunk_size)) != u64::from(count) {
+    if count != (expected_length - 12) / 20 {
         return Err(invalid("inconsistent WIM integrity digest count"));
     }
     Ok(())
@@ -966,6 +972,32 @@ mod tests {
     }
 
     #[test]
+    fn sizes_integrity_tables() {
+        let chunk = 10 * 1024 * 1024;
+        for (covered, length) in [
+            (0, 12),
+            (1, 32),
+            (u64::from(chunk), 32),
+            (u64::from(chunk) + 1, 52),
+            (5 * u64::from(chunk), 112),
+        ] {
+            assert_eq!(integrity_table_size(covered, chunk).unwrap(), length);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_integrity_table_sizes() {
+        let max_count = u64::from((u32::MAX - 12) / 20);
+        assert_eq!(integrity_table_size(max_count, 1).unwrap(), 4_294_967_292);
+        for (covered, chunk) in [(0, 0), (max_count + 1, 1), (u64::MAX, 1), (u64::MAX, 2)] {
+            assert_eq!(
+                integrity_table_size(covered, chunk).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
     fn validates_optional_integrity_tables() {
         let mut absent = lookup_fixture();
         absent[124..148].fill(0);
@@ -1011,6 +1043,8 @@ mod tests {
             (32, 1, 1920, 31),
             (32, 1, 1920, 33),
             (52, 1, 1920, 52),
+            (32, 2, 1920, 32),
+            (32, u32::MAX, 1920, 32),
             (32, u32::MAX, 1, 32),
         ] {
             check_integrity(&integrity_fixture(length, count, chunk, stored), false);
