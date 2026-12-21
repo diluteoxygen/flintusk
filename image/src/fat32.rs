@@ -456,7 +456,7 @@ pub fn create_fat32_directory(
     let fat_start = offset + u64::from(layout.reserved_sectors) * SECTOR_SIZE;
     let fat_bytes = u64::from(layout.sectors_per_fat) * SECTOR_SIZE;
     // Allocations are contiguous and only link to the next cluster. Reject
-    // arbitrary incoming links before checking directory chain boundaries.
+    // arbitrary incoming links, including from clusters marked free by FSInfo.
     let fats = [fat_start, fat_start + fat_bytes];
     let mut buffer = [0; 32 * 1024];
     for fat in fats {
@@ -473,6 +473,16 @@ pub fn create_fat32_directory(
                     return Err(invalid());
                 }
             }
+        }
+        let end = layout.cluster_count + 2;
+        while cluster < end {
+            let entries = (end - cluster).min((buffer.len() / 4) as u32);
+            let bytes = &mut buffer[..entries as usize * 4];
+            read_exact_at(file, bytes, fat + u64::from(cluster) * 4)?;
+            if bytes.iter().any(|&byte| byte != 0) {
+                return Err(invalid());
+            }
+            cluster += entries;
         }
     }
     let directory = &mut buffer[..cluster_bytes as usize];

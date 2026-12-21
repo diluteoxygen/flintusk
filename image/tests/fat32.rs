@@ -1098,35 +1098,65 @@ fn nested_directory_rejections_preserve_image() {
 
 #[test]
 fn cross_linked_parent_first_fat() {
-    assert_cross_linked_directory_rejected(true, 1);
+    assert_cross_linked_directory_rejected(true, 1, false);
 }
 
 #[test]
 fn cross_linked_parent_second_fat() {
-    assert_cross_linked_directory_rejected(true, 2);
+    assert_cross_linked_directory_rejected(true, 2, false);
 }
 
 #[test]
 fn cross_linked_parent_both_fats() {
-    assert_cross_linked_directory_rejected(true, 3);
+    assert_cross_linked_directory_rejected(true, 3, false);
 }
 
 #[test]
 fn cross_linked_ancestor_first_fat() {
-    assert_cross_linked_directory_rejected(false, 1);
+    assert_cross_linked_directory_rejected(false, 1, false);
 }
 
 #[test]
 fn cross_linked_ancestor_second_fat() {
-    assert_cross_linked_directory_rejected(false, 2);
+    assert_cross_linked_directory_rejected(false, 2, false);
 }
 
 #[test]
 fn cross_linked_ancestor_both_fats() {
-    assert_cross_linked_directory_rejected(false, 3);
+    assert_cross_linked_directory_rejected(false, 3, false);
 }
 
-fn assert_cross_linked_directory_rejected(target_is_parent: bool, copies: u8) {
+#[test]
+fn free_cluster_link_to_parent_first_fat() {
+    assert_cross_linked_directory_rejected(true, 1, true);
+}
+
+#[test]
+fn free_cluster_link_to_parent_second_fat() {
+    assert_cross_linked_directory_rejected(true, 2, true);
+}
+
+#[test]
+fn free_cluster_link_to_parent_both_fats() {
+    assert_cross_linked_directory_rejected(true, 3, true);
+}
+
+#[test]
+fn free_cluster_link_to_ancestor_first_fat() {
+    assert_cross_linked_directory_rejected(false, 1, true);
+}
+
+#[test]
+fn free_cluster_link_to_ancestor_second_fat() {
+    assert_cross_linked_directory_rejected(false, 2, true);
+}
+
+#[test]
+fn free_cluster_link_to_ancestor_both_fats() {
+    assert_cross_linked_directory_rejected(false, 3, true);
+}
+
+fn assert_cross_linked_directory_rejected(target_is_parent: bool, copies: u8, later_free: bool) {
     use flintusk_image::{
         allocate_fat32, create_fat32_directory, create_fat32_root_entry, format_fat32,
     };
@@ -1143,10 +1173,16 @@ fn assert_cross_linked_directory_rejected(target_is_parent: bool, copies: u8) {
     let efi = create_fat32_directory(&file, SECTOR, capacity, 2, "EFI").unwrap();
     let boot = create_fat32_directory(&file, SECTOR, capacity, efi, "BOOT").unwrap();
     let target = if target_is_parent { boot } else { efi };
+    let source = if later_free {
+        layout.cluster_count + 1
+    } else {
+        data.first_cluster + 1
+    };
+    assert!(!later_free || source > boot + 1);
     for copy in 0..2 {
         if copies & (1 << copy) != 0 {
             let fat = SECTOR + (32 + copy * u64::from(layout.sectors_per_fat)) * SECTOR;
-            file.seek(SeekFrom::Start(fat + u64::from(data.first_cluster + 1) * 4))
+            file.seek(SeekFrom::Start(fat + u64::from(source) * 4))
                 .unwrap();
             file.write_all(&target.to_le_bytes()).unwrap();
         }
@@ -1154,7 +1190,7 @@ fn assert_cross_linked_directory_rejected(target_is_parent: bool, copies: u8) {
     let original = read_at(&mut file, 0, size as usize);
     assert!(
         create_fat32_directory(&file, SECTOR, capacity, boot, "NEW").is_err(),
-        "accepted incoming link to cluster {target} in FAT copies {copies}"
+        "accepted incoming link from cluster {source} to {target} in FAT copies {copies}"
     );
     assert!(read_at(&mut file, 0, original.len()) == original);
 }
