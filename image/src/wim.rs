@@ -2,6 +2,9 @@ use crate::invalid;
 use std::io::{self, Read, Seek, SeekFrom};
 
 const HEADER_SIZE: usize = 208;
+const LOOKUP_RECORD_SIZE: usize = 50;
+const RESOURCE_METADATA: u8 = 0x02;
+const RESOURCE_COMPRESSED: u8 = 0x04;
 const RESOURCE_SIZE_MASK: u64 = (1 << 56) - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +40,54 @@ pub fn read_wim_header<R: Read + Seek>(source: &mut R) -> io::Result<WimHeader> 
     let result = parse_header(source);
     source.seek(SeekFrom::Start(position))?;
     result
+}
+
+/// Validate the uncompressed lookup table of a standalone WIM 1.13 stream.
+/// Each 50-byte record must refer to a resource within the same logical stream.
+/// Supports ordinary compressed and uncompressed resources, including metadata.
+/// Resource payloads, reference counts and hashes are not verified.
+/// Restores the original stream position on success or error.
+pub fn validate_wim_lookup_table<R: Read + Seek>(source: &mut R) -> io::Result<()> {
+    let position = source.stream_position()?;
+    let result = validate_lookup(source);
+    source.seek(SeekFrom::Start(position))?;
+    result
+}
+
+fn validate_lookup<R: Read + Seek>(source: &mut R) -> io::Result<()> {
+    let header = parse_header(source)?;
+    if header.version != 0x10d00 || header.total_parts != 1 {
+        return Err(invalid("unsupported WIM version or split layout"));
+    }
+    let table = header.lookup_table;
+    if table.flags & !RESOURCE_METADATA != 0 || table.stored_size != table.original_size {
+        return Err(invalid("unsupported WIM lookup table layout"));
+    }
+    if table.stored_size % LOOKUP_RECORD_SIZE as u64 != 0 {
+        return Err(invalid("misaligned WIM lookup table"));
+    }
+
+    let size = source.seek(SeekFrom::End(0))?;
+    source.seek(SeekFrom::Start(table.offset))?;
+    let mut records = io::BufReader::new(source.take(table.stored_size));
+    let mut bytes = [0; LOOKUP_RECORD_SIZE];
+    for _ in 0..table.stored_size / LOOKUP_RECORD_SIZE as u64 {
+        records.read_exact(&mut bytes)?;
+        let resource = parse_resource(&bytes[..24], size)?;
+        let part = u16::from_le_bytes(bytes[24..26].try_into().unwrap());
+        if part != header.part_number {
+            return Err(invalid("unsupported WIM resource part number"));
+        }
+        if resource.flags & !(RESOURCE_METADATA | RESOURCE_COMPRESSED) != 0 {
+            return Err(invalid("unsupported WIM lookup resource layout"));
+        }
+        if resource.flags & RESOURCE_COMPRESSED == 0
+            && resource.stored_size != resource.original_size
+        {
+            return Err(invalid("inconsistent uncompressed WIM resource size"));
+        }
+    }
+    Ok(())
 }
 
 fn parse_header<R: Read + Seek>(source: &mut R) -> io::Result<WimHeader> {
@@ -144,6 +195,157 @@ mod tests {
             std::io::ErrorKind::InvalidData
         );
         assert_eq!(file.stream_position().unwrap(), 17);
+    }
+
+    fn lookup_fixture() -> Vec<u8> {
+        let mut bytes = vec![0; 2128];
+        bytes[..208].copy_from_slice(&header());
+        resource(&mut bytes, 48, 2, 100, 2028, 100);
+        for (at, flags, stored, original) in [(2028, 2, 12, 12), (2078, 4, 8, 32)] {
+            resource(
+                &mut bytes,
+                at,
+                flags,
+                stored,
+                256 + (at - 2028) as u64,
+                original,
+            );
+            bytes[at + 24..at + 26].copy_from_slice(&1u16.to_le_bytes());
+            bytes[at + 26..at + 30].copy_from_slice(&1u32.to_le_bytes());
+            bytes[at + 30..at + 50].fill(0x42);
+        }
+        bytes
+    }
+
+    fn lookup_extents() -> crate::IsoFileExtents {
+        crate::IsoFileExtents {
+            extents: [(4096, 2048), (8192, 80)]
+                .into_iter()
+                .map(|(offset_bytes, size_bytes)| crate::IsoEntry {
+                    name: "INSTALL.WIM".into(),
+                    offset_bytes,
+                    size_bytes,
+                    is_dir: false,
+                })
+                .collect(),
+            size_bytes: 2128,
+        }
+    }
+
+    fn extent_fixture(bytes: &[u8]) -> std::fs::File {
+        let mut file = fixture(&[], 8272);
+        file.seek(SeekFrom::Start(4096)).unwrap();
+        file.write_all(&bytes[..2048]).unwrap();
+        file.seek(SeekFrom::Start(8192)).unwrap();
+        file.write_all(&bytes[2048..]).unwrap();
+        file
+    }
+
+    #[test]
+    fn validates_lookup_records_across_iso_extents() {
+        let bytes = lookup_fixture();
+        let mut file = extent_fixture(&bytes);
+        let extents = lookup_extents();
+        let mut reader = extents.reader(&mut file).unwrap();
+        reader.seek(SeekFrom::Start(2047)).unwrap();
+        validate_wim_lookup_table(&mut reader).unwrap();
+        assert_eq!(reader.stream_position().unwrap(), 2047);
+    }
+
+    #[test]
+    fn rejects_lookup_resource_outside_logical_extent_stream() {
+        let mut bytes = lookup_fixture();
+        resource(&mut bytes, 2078, 4, 8, 4096, 32);
+        let mut file = extent_fixture(&bytes);
+        let extents = lookup_extents();
+        let mut reader = extents.reader(&mut file).unwrap();
+        reader.seek(SeekFrom::Start(2128)).unwrap();
+        assert_eq!(
+            validate_wim_lookup_table(&mut reader).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(reader.stream_position().unwrap(), 2128);
+    }
+
+    #[test]
+    fn rejects_truncated_lookup_across_iso_extents() {
+        let mut file = extent_fixture(&lookup_fixture());
+        let handle = file.try_clone().unwrap();
+        let extents = lookup_extents();
+        let mut reader = extents.reader(&mut file).unwrap();
+        reader.seek(SeekFrom::Start(31)).unwrap();
+        handle.set_len(8271).unwrap();
+        assert_eq!(
+            validate_wim_lookup_table(&mut reader).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(reader.stream_position().unwrap(), 31);
+    }
+
+    fn reject_lookup(bytes: &[u8], len: u64) {
+        let mut file = fixture(bytes, len);
+        assert_eq!(
+            validate_wim_lookup_table(&mut file).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(file.stream_position().unwrap(), 17);
+    }
+
+    #[test]
+    fn validates_empty_and_rejects_misaligned_or_truncated_lookup_tables() {
+        let mut bytes = lookup_fixture();
+        resource(&mut bytes, 48, 2, 0, 0, 0);
+        let mut file = fixture(&bytes, 2128);
+        validate_wim_lookup_table(&mut file).unwrap();
+        assert_eq!(file.stream_position().unwrap(), 17);
+        for size in [1, 49, 51, 99] {
+            resource(&mut bytes, 48, 2, size, 2028, size);
+            reject_lookup(&bytes, 2128);
+        }
+        reject_lookup(&lookup_fixture(), 2127);
+    }
+
+    #[test]
+    fn rejects_invalid_lookup_resource_ranges() {
+        for offset in [207, 2121, u64::MAX - 3] {
+            let mut bytes = lookup_fixture();
+            resource(&mut bytes, 2078, 4, 8, offset, 32);
+            reject_lookup(&bytes, 2128);
+        }
+        let mut bytes = lookup_fixture();
+        resource(&mut bytes, 48, 2, 100, u64::MAX - 49, 100);
+        reject_lookup(&bytes, 2128);
+    }
+
+    #[test]
+    fn rejects_unsupported_lookup_layouts() {
+        for flags in [1, 4, 8, 16, 128] {
+            let mut bytes = lookup_fixture();
+            resource(&mut bytes, 48, flags, 100, 2028, 100);
+            reject_lookup(&bytes, 2128);
+        }
+        let mut bytes = lookup_fixture();
+        resource(&mut bytes, 48, 2, 100, 2028, 150);
+        reject_lookup(&bytes, 2128);
+        for flags in [1, 8, 16, 128] {
+            let mut bytes = lookup_fixture();
+            resource(&mut bytes, 2078, flags, 8, 256, 8);
+            reject_lookup(&bytes, 2128);
+        }
+        let mut bytes = lookup_fixture();
+        resource(&mut bytes, 2078, 0, 8, 256, 32);
+        reject_lookup(&bytes, 2128);
+        for part in [0u16, 2] {
+            let mut bytes = lookup_fixture();
+            bytes[2102..2104].copy_from_slice(&part.to_le_bytes());
+            reject_lookup(&bytes, 2128);
+        }
+        let mut bytes = lookup_fixture();
+        bytes[42..44].copy_from_slice(&2u16.to_le_bytes());
+        reject_lookup(&bytes, 2128);
+        let mut bytes = lookup_fixture();
+        bytes[12..16].copy_from_slice(&0xe00u32.to_le_bytes());
+        reject_lookup(&bytes, 2128);
     }
 
     #[test]

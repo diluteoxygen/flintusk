@@ -20,7 +20,7 @@ pub use iso::{
     read_iso_directory, read_iso_file, read_iso_root,
 };
 pub use partition::{GptLayout, build_gpt, build_mbr};
-pub use wim::{WimHeader, WimResource, read_wim_header};
+pub use wim::{WimHeader, WimResource, read_wim_header, validate_wim_lookup_table};
 
 #[derive(Debug, Clone, Copy)]
 pub struct RawImage {
