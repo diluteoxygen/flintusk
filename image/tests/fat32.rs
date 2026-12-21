@@ -1771,6 +1771,100 @@ fn rejects_repeated_uefi_x64_extraction_without_writes() {
 }
 
 #[test]
+fn extracts_uefi_x64_loader_with_exact_cluster_capacity() {
+    use flintusk_image::{allocate_fat32, extract_uefi_x64_to_fat32, format_fat32};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let payload: Vec<u8> = (0..513).map(|i| (i % 251) as u8).collect();
+    let mut source = tempfile::tempfile().unwrap();
+    source.write_all(&uefi_iso_fixture(&payload)).unwrap();
+    source.seek(SeekFrom::Start(123)).unwrap();
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let mut file = fixture(capacity + 2 * SECTOR);
+    let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+    assert_eq!(layout.sectors_per_cluster, 1);
+    allocate_fat32(
+        &file,
+        SECTOR,
+        capacity,
+        u64::from(layout.cluster_count - 5) * SECTOR,
+    )
+    .unwrap();
+
+    let efi = layout.cluster_count - 2;
+    let boot = efi + 1;
+    let loader = boot + 1;
+    let fat_size = u64::from(layout.sectors_per_fat) * SECTOR;
+    let fat_start = SECTOR + u64::from(layout.reserved_sectors) * SECTOR;
+    let fat_len = ((layout.cluster_count + 2) * 4) as usize;
+    let mut expected_fat = read_at(&mut file, fat_start, fat_len);
+    assert_eq!(
+        read_at(&mut file, fat_start + fat_size, fat_len),
+        expected_fat
+    );
+    assert!(
+        expected_fat[8..efi as usize * 4]
+            .chunks_exact(4)
+            .all(|entry| entry != [0; 4])
+    );
+    assert_eq!(&expected_fat[efi as usize * 4..], &[0; 16]);
+    for sector in [1, 7] {
+        assert_eq!(
+            read_at(&mut file, SECTOR + sector * SECTOR + 488, 4),
+            4u32.to_le_bytes()
+        );
+    }
+
+    extract_uefi_x64_to_fat32(&mut source, &file, SECTOR, capacity).unwrap();
+
+    assert_eq!(source.stream_position().unwrap(), 123);
+    let root = SECTOR + u64::from(layout.first_data_sector) * SECTOR;
+    let data = |cluster: u32| root + u64::from(cluster - 2) * SECTOR;
+    let entry = |name: &[u8; 11], attributes: u8, cluster: u32, size: u32| {
+        let mut entry = [0; 32];
+        entry[..11].copy_from_slice(name);
+        entry[11] = attributes;
+        entry[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+        entry[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
+        entry[28..32].copy_from_slice(&size.to_le_bytes());
+        entry
+    };
+    let mut directory = [0; 512];
+    directory[..32].copy_from_slice(&entry(b"EFI        ", 0x10, efi, 0));
+    assert_eq!(read_at(&mut file, root, 512), directory);
+    directory[..32].copy_from_slice(&entry(b".          ", 0x10, efi, 0));
+    directory[32..64].copy_from_slice(&entry(b"..         ", 0x10, 0, 0));
+    directory[64..96].copy_from_slice(&entry(b"BOOT       ", 0x10, boot, 0));
+    assert_eq!(read_at(&mut file, data(efi), 512), directory);
+    directory[..32].copy_from_slice(&entry(b".          ", 0x10, boot, 0));
+    directory[32..64].copy_from_slice(&entry(b"..         ", 0x10, efi, 0));
+    directory[64..96].copy_from_slice(&entry(b"BOOTX64 EFI", 0x20, loader, 513));
+    assert_eq!(read_at(&mut file, data(boot), 512), directory);
+    assert_eq!(read_at(&mut file, data(loader), payload.len()), payload);
+    assert_eq!(read_at(&mut file, data(loader) + 513, 511), [0xa5; 511]);
+
+    for (cluster, link) in [
+        (efi, 0x0fff_ffff),
+        (boot, 0x0fff_ffff),
+        (loader, loader + 1),
+        (loader + 1, 0x0fff_ffff),
+    ] {
+        let offset = cluster as usize * 4;
+        expected_fat[offset..offset + 4].copy_from_slice(&link.to_le_bytes());
+    }
+    for fat in [fat_start, fat_start + fat_size] {
+        assert_eq!(read_at(&mut file, fat, fat_len), expected_fat);
+    }
+    for sector in [1, 7] {
+        let info = read_at(&mut file, SECTOR + sector * SECTOR + 488, 8);
+        assert_eq!(&info[..4], &0u32.to_le_bytes());
+        assert_eq!(&info[4..], &u32::MAX.to_le_bytes());
+    }
+    assert_extraction_bounds(&mut file, capacity);
+}
+
+#[test]
 fn rejects_uefi_x64_extraction_with_insufficient_clusters_without_writes() {
     use flintusk_image::{allocate_fat32, extract_uefi_x64_to_fat32, format_fat32};
     use std::io::{Seek, SeekFrom, Write};
