@@ -96,7 +96,8 @@ struct PartPlacement {
 /// must match a metadata lookup record.
 /// Layout is header, file resources, image metadata, local lookup table, then XML.
 /// Placements are in lookup table order: metadata in source lookup order first,
-/// followed by files in ascending source offset order.
+/// followed by compressed files, then uncompressed files, each in ascending
+/// source offset order within the part.
 /// Placements retain source descriptors and supply their part-local offsets.
 /// Each lookup record will use the containing part number. XML retains its
 /// source encoding. A single-part plan retains the relocated boot metadata
@@ -207,6 +208,8 @@ fn layout_part(
     };
     let metadata_count = resources.partition_point(|p| p.resource.flags & RESOURCE_METADATA != 0);
     let (metadata, files) = resources.split_at_mut(metadata_count);
+    // wimlib copies compressed file resources before writing uncompressed ones.
+    files.sort_by_key(|p| p.resource.flags & RESOURCE_COMPRESSED == 0);
     for placement in files.iter_mut().chain(metadata) {
         let relocated = place(placement.resource)?;
         placement.destination_offset = relocated.offset;
