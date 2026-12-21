@@ -678,8 +678,8 @@ fn directory_entry_slot(directory: &[u8], name: &[u8; 11], first: u32) -> io::Re
 /// uppercase short name. The source must remain stable and distinct from the
 /// destination, whose contents, length and access flags must be exclusively
 /// controlled. The directory entry is written only after copying succeeds.
-/// If copying fails after allocation, the clusters remain reserved; reformat
-/// before continuing after a copy or metadata write error.
+/// A failed copy may leave data in free clusters, but does not reserve them.
+/// Reformat before continuing after a metadata write error.
 pub fn extract_iso_file_to_fat32<R: Read + Seek>(
     source: &mut R,
     entry: &IsoEntry,
@@ -722,13 +722,22 @@ pub fn extract_iso_file_to_fat32_directory<R: Read + Seek>(
     read_exact_at(file, directory, position)?;
     directory_entry_slot(directory, &encoded_name, 0)?;
 
-    let allocation = allocate_fat32(file, offset, capacity, entry.size_bytes)?;
-    if let Some(chain) = allocation {
-        let mut writer = Fat32DataWriter::new(file, chain.data_offset, entry.size_bytes)?;
+    if entry.size_bytes.div_ceil(cluster_bytes) > u64::from(free) {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "insufficient FAT32 clusters",
+        ));
+    }
+    if entry.size_bytes != 0 {
+        // The validated free clusters remain available under exclusive access
+        // until copying succeeds and their FAT chain is committed.
+        let data_offset = root + u64::from(allocated_end - 2) * cluster_bytes;
+        let mut writer = Fat32DataWriter::new(file, data_offset, entry.size_bytes)?;
         copy_iso_file(source, entry, &mut writer)?;
     } else {
         copy_iso_file(source, entry, &mut io::sink())?;
     }
+    let allocation = allocate_fat32(file, offset, capacity, entry.size_bytes)?;
     create_fat32_entry(
         file,
         offset,

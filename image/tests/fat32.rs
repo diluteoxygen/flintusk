@@ -2105,6 +2105,30 @@ fn propagates_uefi_x64_loader_read_failure() {
         "BOOT directory must end before a loader entry becomes visible"
     );
 
+    let fat_start = SECTOR + u64::from(layout.reserved_sectors) * SECTOR;
+    let fat_size = u64::from(layout.sectors_per_fat) * SECTOR;
+    let fat = read_at(&mut file, fat_start, fat_size as usize);
+    assert_eq!(
+        read_at(&mut file, fat_start + fat_size, fat_size as usize),
+        fat
+    );
+    assert_eq!(&fat[..4], &0x0fff_fff8u32.to_le_bytes());
+    for cluster in 1..=4 {
+        assert_eq!(
+            &fat[cluster * 4..cluster * 4 + 4],
+            &0x0fff_ffffu32.to_le_bytes()
+        );
+    }
+    assert!(
+        fat[20..].iter().all(|&byte| byte == 0),
+        "orphaned loader chain"
+    );
+
+    let info = read_at(&mut file, 2 * SECTOR, 512);
+    assert_eq!(read_at(&mut file, 8 * SECTOR, 512), info);
+    assert_eq!(&info[488..492], &(layout.cluster_count - 3).to_le_bytes());
+    assert_eq!(&info[492..496], &5u32.to_le_bytes());
+
     assert_eq!(error.kind(), ErrorKind::Other);
     assert_eq!(error.to_string(), "injected loader read failure");
     assert_eq!(source.stream_position().unwrap(), 123);
