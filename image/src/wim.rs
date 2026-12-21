@@ -309,6 +309,11 @@ impl WimSplitPart {
             return Err(invalid("invalid WIM lookup table placement"));
         }
         if self.integrity != EMPTY_RESOURCE {
+            if self.xml != EMPTY_RESOURCE
+                && self.xml.offset.checked_add(self.xml.stored_size) != Some(self.integrity.offset)
+            {
+                return Err(invalid("invalid WIM XML placement"));
+            }
             let size = u64::from(integrity_table_size(
                 coverage.end - coverage.start,
                 INTEGRITY_CHUNK_SIZE,
@@ -1371,6 +1376,22 @@ mod tests {
         assert_invalid_integrity_destination(|part| {
             part.integrity.offset = u64::MAX;
             part.size_bytes = u64::MAX;
+        });
+    }
+
+    #[test]
+    fn split_rejects_integrity_destination_xml_overlap() {
+        assert_invalid_integrity_destination(|part| {
+            part.integrity.offset -= 1;
+            part.size_bytes -= 1;
+        });
+    }
+
+    #[test]
+    fn split_rejects_integrity_destination_xml_gap() {
+        assert_invalid_integrity_destination(|part| {
+            part.integrity.offset += 1;
+            part.size_bytes += 1;
         });
     }
 
