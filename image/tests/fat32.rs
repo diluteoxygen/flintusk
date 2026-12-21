@@ -1771,6 +1771,33 @@ fn rejects_missing_or_malformed_uefi_x64_paths_without_writes() {
 }
 
 #[test]
+fn rejects_empty_uefi_x64_loader_without_writes() {
+    use flintusk_image::{extract_uefi_x64_to_fat32, find_uefi_x64, format_fat32};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let mut source = tempfile::tempfile().unwrap();
+    source.write_all(&uefi_iso_fixture(&[])).unwrap();
+    source.seek(SeekFrom::Start(123)).unwrap();
+    assert_eq!(find_uefi_x64(&mut source).unwrap().unwrap().size_bytes, 0);
+    assert_eq!(source.stream_position().unwrap(), 123);
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let mut file = fixture(capacity + 2 * SECTOR);
+    format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let original = read_at(&mut file, 0, (capacity + 2 * SECTOR) as usize);
+
+    assert_eq!(
+        extract_uefi_x64_to_fat32(&mut source, &file, SECTOR, capacity)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(source.stream_position().unwrap(), 123);
+    assert!(read_at(&mut file, 0, original.len()) == original);
+    assert_extraction_bounds(&mut file, capacity);
+}
+
+#[test]
 fn propagates_uefi_x64_loader_read_failure() {
     use flintusk_image::{extract_uefi_x64_to_fat32, find_uefi_x64, format_fat32};
     use std::io::{self, Read, Seek, SeekFrom, Write};

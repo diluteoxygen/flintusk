@@ -742,7 +742,7 @@ pub fn extract_iso_file_to_fat32_directory<R: Read + Seek>(
 
 /// Extract EFI/BOOT/BOOTX64.EFI from an ISO into a freshly formatted FAT32
 /// partition, creating both directories. A missing path returns NotFound;
-/// malformed ISO paths are rejected before modifying the destination.
+/// malformed ISO paths and empty loaders are rejected before modifying the destination.
 /// The source cursor is restored on success or error. Source stability,
 /// exclusive destination access, and write error handling follow
 /// extract_iso_file_to_fat32.
@@ -754,6 +754,12 @@ pub fn extract_uefi_x64_to_fat32<R: Read + Seek>(
 ) -> io::Result<()> {
     let entry = find_uefi_x64(source)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ISO has no x64 UEFI loader"))?;
+    if entry.size_bytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty x64 UEFI loader",
+        ));
+    }
     let efi = create_fat32_directory(file, offset, capacity, 2, "EFI")?;
     let boot = create_fat32_directory(file, offset, capacity, efi, "BOOT")?;
     extract_iso_file_to_fat32_directory(source, &entry, file, offset, capacity, boot, "BOOTX64.EFI")
