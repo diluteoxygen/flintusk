@@ -1736,6 +1736,41 @@ fn extracts_uefi_x64_loader_into_fresh_fat32() {
 }
 
 #[test]
+fn rejects_repeated_uefi_x64_extraction_without_writes() {
+    use flintusk_image::{extract_uefi_x64_to_fat32, format_fat32};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let payload: Vec<u8> = (0..513).map(|i| (i % 251) as u8).collect();
+    let mut source = tempfile::tempfile().unwrap();
+    source.write_all(&uefi_iso_fixture(&payload)).unwrap();
+    source.seek(SeekFrom::Start(123)).unwrap();
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let mut file = fixture(capacity + 2 * SECTOR);
+    let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let root = SECTOR + u64::from(layout.first_data_sector) * SECTOR;
+    extract_uefi_x64_to_fat32(&mut source, &file, SECTOR, capacity).unwrap();
+    assert_eq!(source.stream_position().unwrap(), 123);
+    assert_eq!(
+        read_at(&mut file, root + 3 * SECTOR, payload.len()),
+        payload
+    );
+    assert_extraction_bounds(&mut file, capacity);
+    let original = read_at(&mut file, 0, (capacity + 2 * SECTOR) as usize);
+
+    source.seek(SeekFrom::Start(456)).unwrap();
+    assert_eq!(
+        extract_uefi_x64_to_fat32(&mut source, &file, SECTOR, capacity)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(source.stream_position().unwrap(), 456);
+    assert!(read_at(&mut file, 0, original.len()) == original);
+    assert_extraction_bounds(&mut file, capacity);
+}
+
+#[test]
 fn rejects_missing_or_malformed_uefi_x64_paths_without_writes() {
     use flintusk_image::{extract_uefi_x64_to_fat32, format_fat32};
     use std::io::{Seek, SeekFrom, Write};
