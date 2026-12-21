@@ -1194,3 +1194,98 @@ fn assert_cross_linked_directory_rejected(target_is_parent: bool, copies: u8, la
     );
     assert!(read_at(&mut file, 0, original.len()) == original);
 }
+
+#[test]
+fn duplicate_parent_directory_reference() {
+    assert_ancestor_alias_rejected(true, 0x10);
+}
+
+#[test]
+fn duplicate_ancestor_directory_reference() {
+    assert_ancestor_alias_rejected(false, 0x10);
+}
+
+#[test]
+fn regular_file_alias_to_parent() {
+    assert_ancestor_alias_rejected(true, 0x20);
+}
+
+#[test]
+fn regular_file_alias_to_ancestor() {
+    assert_ancestor_alias_rejected(false, 0x20);
+}
+
+fn assert_ancestor_alias_rejected(target_is_parent: bool, attributes: u8) {
+    use flintusk_image::{create_fat32_directory, format_fat32};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let size = capacity + 2 * SECTOR;
+    let mut file = fixture(size);
+    let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let root = SECTOR + u64::from(layout.first_data_sector) * SECTOR;
+    let efi = create_fat32_directory(&file, SECTOR, capacity, 2, "EFI").unwrap();
+    let boot = create_fat32_directory(&file, SECTOR, capacity, efi, "BOOT").unwrap();
+    let position = if target_is_parent {
+        root + SECTOR + 64
+    } else {
+        root
+    };
+    let mut alias = read_at(&mut file, position, 32);
+    alias[..11].copy_from_slice(b"ALIAS      ");
+    alias[11] = attributes;
+    if attributes == 0x20 {
+        alias[28..32].copy_from_slice(&512u32.to_le_bytes());
+    }
+    file.seek(SeekFrom::Start(position + 32)).unwrap();
+    file.write_all(&alias).unwrap();
+    let original = read_at(&mut file, 0, size as usize);
+    assert_eq!(
+        create_fat32_directory(&file, SECTOR, capacity, boot, "NEW")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(read_at(&mut file, 0, original.len()) == original);
+}
+
+#[test]
+fn unrelated_chain_disagreement_first_fat() {
+    assert_unrelated_chain_disagreement_rejected(0);
+}
+
+#[test]
+fn unrelated_chain_disagreement_second_fat() {
+    assert_unrelated_chain_disagreement_rejected(1);
+}
+
+fn assert_unrelated_chain_disagreement_rejected(copy: u64) {
+    use flintusk_image::{
+        allocate_fat32, create_fat32_directory, create_fat32_root_entry, format_fat32,
+    };
+    use std::io::{Seek, SeekFrom, Write};
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let size = capacity + 2 * SECTOR;
+    let mut file = fixture(size);
+    let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let data = allocate_fat32(&file, SECTOR, capacity, 2 * SECTOR)
+        .unwrap()
+        .unwrap();
+    create_fat32_root_entry(&file, SECTOR, capacity, "FILE", Some(data), 2 * SECTOR).unwrap();
+    let efi = create_fat32_directory(&file, SECTOR, capacity, 2, "EFI").unwrap();
+    let boot = create_fat32_directory(&file, SECTOR, capacity, efi, "BOOT").unwrap();
+    // Both copies still describe contiguous chains, but one splits the file.
+    let fat = SECTOR + (32 + copy * u64::from(layout.sectors_per_fat)) * SECTOR;
+    file.seek(SeekFrom::Start(fat + u64::from(data.first_cluster) * 4))
+        .unwrap();
+    file.write_all(&0x0fff_ffffu32.to_le_bytes()).unwrap();
+    let original = read_at(&mut file, 0, size as usize);
+    assert_eq!(
+        create_fat32_directory(&file, SECTOR, capacity, boot, "NEW")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(read_at(&mut file, 0, original.len()) == original);
+}

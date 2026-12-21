@@ -459,22 +459,29 @@ pub fn create_fat32_directory(
     // arbitrary incoming links, including from clusters marked free by FSInfo.
     let fats = [fat_start, fat_start + fat_bytes];
     let mut buffer = [0; 32 * 1024];
-    for fat in fats {
-        let mut cluster = 3;
-        while cluster < allocated_end {
-            let entries = (allocated_end - cluster).min((buffer.len() / 4) as u32);
-            let bytes = &mut buffer[..entries as usize * 4];
-            read_exact_at(file, bytes, fat + u64::from(cluster) * 4)?;
-            for entry in bytes.chunks_exact(4) {
-                cluster += 1;
-                if entry != 0x0fff_ffffu32.to_le_bytes()
-                    && (cluster == allocated_end || entry != cluster.to_le_bytes())
-                {
-                    return Err(invalid());
-                }
+    let mut mirror = [0; 32 * 1024];
+    let mut cluster = 3;
+    while cluster < allocated_end {
+        let entries = (allocated_end - cluster).min((buffer.len() / 4) as u32);
+        let bytes = &mut buffer[..entries as usize * 4];
+        let other = &mut mirror[..bytes.len()];
+        read_exact_at(file, bytes, fats[0] + u64::from(cluster) * 4)?;
+        read_exact_at(file, other, fats[1] + u64::from(cluster) * 4)?;
+        if bytes != other {
+            return Err(invalid());
+        }
+        for entry in bytes.chunks_exact(4) {
+            cluster += 1;
+            if entry != 0x0fff_ffffu32.to_le_bytes()
+                && (cluster == allocated_end || entry != cluster.to_le_bytes())
+            {
+                return Err(invalid());
             }
         }
-        let end = layout.cluster_count + 2;
+    }
+    let end = layout.cluster_count + 2;
+    for fat in fats {
+        let mut cluster = allocated_end;
         while cluster < end {
             let entries = (end - cluster).min((buffer.len() / 4) as u32);
             let bytes = &mut buffer[..entries as usize * 4];
@@ -517,15 +524,16 @@ pub fn create_fat32_directory(
             directory,
             root + u64::from(ancestor - 2) * cluster_bytes,
         )?;
-        if !directory
+        let mut references = directory
             .chunks_exact(32)
             .take_while(|entry| entry[0] != 0)
-            .any(|entry| {
-                entry[0] != 0xe5
-                    && entry[0] != b'.'
-                    && entry[11] == 0x10
-                    && entry_cluster(entry) == current
-            })
+            .filter(|entry| {
+                entry[0] != 0xe5 && entry[11] != 0x0f && entry_cluster(entry) == current
+            });
+        if references
+            .next()
+            .is_none_or(|entry| entry[11] != 0x10 || entry[0] == b'.')
+            || references.next().is_some()
         {
             return Err(invalid());
         }
