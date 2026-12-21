@@ -367,25 +367,7 @@ pub fn create_fat32_entry(
     let mut buffer = [0; 32 * 1024];
     for fat in [fat_start, fat_start + fat_bytes] {
         if let Some(chain) = allocation {
-            // A file must start at a chain boundary, even if a suffix fits its size.
-            read_exact_at(file, &mut buffer[..4], fat + u64::from(first - 1) * 4)?;
-            if buffer[..4] != 0x0fff_ffffu32.to_le_bytes() {
-                return Err(invalid());
-            }
-            let end = first + chain.cluster_count;
-            let mut cluster = first;
-            while cluster < end {
-                let entries = (end - cluster).min((buffer.len() / 4) as u32);
-                let bytes = &mut buffer[..entries as usize * 4];
-                read_exact_at(file, bytes, fat + u64::from(cluster) * 4)?;
-                for entry in bytes.chunks_exact(4) {
-                    cluster += 1;
-                    let expected = if cluster == end { 0x0fff_ffff } else { cluster };
-                    if entry != expected.to_le_bytes() {
-                        return Err(invalid());
-                    }
-                }
-            }
+            validate_file_chain(file, fat, first, chain.cluster_count, &mut buffer)?;
         }
     }
 
@@ -405,6 +387,41 @@ pub fn create_fat32_entry(
     }
     let entry = short_entry(&name, 0x20, first, size);
     publish_directory_entry(file, position, directory, slot, &entry)
+}
+
+fn validate_file_chain(
+    file: &File,
+    fat: u64,
+    first: u32,
+    count: u32,
+    buffer: &mut [u8],
+) -> io::Result<()> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "inconsistent FAT32 file allocation",
+        )
+    };
+    // A file must start at a chain boundary, even if a suffix fits its size.
+    read_exact_at(file, &mut buffer[..4], fat + u64::from(first - 1) * 4)?;
+    if buffer[..4] != 0x0fff_ffffu32.to_le_bytes() {
+        return Err(invalid());
+    }
+    let end = first + count;
+    let mut cluster = first;
+    while cluster < end {
+        let entries = (end - cluster).min((buffer.len() / 4) as u32);
+        let bytes = &mut buffer[..entries as usize * 4];
+        read_exact_at(file, bytes, fat + u64::from(cluster) * 4)?;
+        for entry in bytes.chunks_exact(4) {
+            cluster += 1;
+            let expected = if cluster == end { 0x0fff_ffff } else { cluster };
+            if entry != expected.to_le_bytes() {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn short_entry(name: &[u8; 11], attributes: u8, first: u32, size: u32) -> [u8; 32] {
@@ -597,6 +614,19 @@ fn validate_directory_tree(
                     return Err(invalid());
                 }
                 pending.push((cluster, current));
+            } else {
+                let size = u32::from_le_bytes(entry[28..32].try_into().unwrap());
+                let count = u64::from(size).div_ceil(cluster_bytes) as u32;
+                if count == 0 {
+                    if cluster != 0 {
+                        return Err(invalid());
+                    }
+                } else {
+                    if cluster == 0 || count > allocated_end - cluster {
+                        return Err(invalid());
+                    }
+                    validate_file_chain(file, fats[0], cluster, count, &mut mirror)?;
+                }
             }
         }
     }

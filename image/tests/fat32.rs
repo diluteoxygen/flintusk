@@ -873,6 +873,38 @@ fn extraction_rejects_corrupt_directory_tree_without_writes() {
 }
 
 #[test]
+fn extraction_rejects_live_file_chain_boundary_corruption_without_writes() {
+    use flintusk_image::{extract_iso_file_to_fat32, format_fat32};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let capacity = MIN_SECTORS * SECTOR;
+    let size = capacity + 2 * SECTOR;
+    let mut file = fixture(size);
+    let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
+    let root = SECTOR + u64::from(layout.first_data_sector) * SECTOR;
+    let (mut source, entry) = extraction_source(&[0x42; 513]);
+    extract_iso_file_to_fat32(&mut source, &entry, &file, SECTOR, capacity, "FIRST").unwrap();
+    extract_iso_file_to_fat32(&mut source, &entry, &file, SECTOR, capacity, "SECOND").unwrap();
+    extract_iso_file_to_fat32(&mut source, &entry, &file, SECTOR, capacity, "THIRD").unwrap();
+    let mut second = read_at(&mut file, root + 32, 32);
+    let (mut source, entry) = extraction_source(b"payload");
+
+    // FIRST occupies clusters 3 and 4, SECOND originally occupies 5 and 6.
+    for (cluster, bytes) in [(4u16, 1u32), (5, 1), (5, 1025), (5, 0), (0, 1)] {
+        second[26..28].copy_from_slice(&cluster.to_le_bytes());
+        second[28..32].copy_from_slice(&bytes.to_le_bytes());
+        file.seek(SeekFrom::Start(root + 32)).unwrap();
+        file.write_all(&second).unwrap();
+        let original = read_at(&mut file, 0, size as usize);
+
+        let result = extract_iso_file_to_fat32(&mut source, &entry, &file, SECTOR, capacity, "NEW");
+        assert_eq!(file.metadata().unwrap().len(), size);
+        assert!(read_at(&mut file, 0, original.len()) == original);
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+}
+
+#[test]
 fn extraction_does_not_publish_truncated_iso_file() {
     use flintusk_image::{extract_iso_file_to_fat32, format_fat32};
     use std::io::Seek;
