@@ -1883,25 +1883,49 @@ fn assert_exact_uefi_x64_capacity(payload_len: usize, free_clusters: u32) {
 
 #[test]
 fn rejects_uefi_x64_extraction_with_insufficient_clusters_without_writes() {
+    // Leave three clusters free: two for directories and one for the loader.
+    assert_insufficient_uefi_x64_capacity(513, 3);
+}
+
+#[test]
+fn rejects_single_cluster_uefi_x64_extraction_with_insufficient_clusters_without_writes() {
+    assert_insufficient_uefi_x64_capacity(512, 2);
+}
+
+fn assert_insufficient_uefi_x64_capacity(payload_len: usize, free_clusters: u32) {
     use flintusk_image::{allocate_fat32, extract_uefi_x64_to_fat32, format_fat32};
     use std::io::{Seek, SeekFrom, Write};
 
     let mut source = tempfile::tempfile().unwrap();
-    source.write_all(&uefi_iso_fixture(&[0x42; 513])).unwrap();
+    source
+        .write_all(&uefi_iso_fixture(&vec![0x42; payload_len]))
+        .unwrap();
     source.seek(SeekFrom::Start(123)).unwrap();
 
     let capacity = MIN_SECTORS * SECTOR;
     let mut file = fixture(capacity + 2 * SECTOR);
     let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
     assert_eq!(layout.sectors_per_cluster, 1);
-    // Leave three clusters free: two for directories and one for the loader.
     allocate_fat32(
         &file,
         SECTOR,
         capacity,
-        u64::from(layout.cluster_count - 4) * SECTOR,
+        u64::from(layout.cluster_count - free_clusters - 1) * SECTOR,
     )
     .unwrap();
+    let fat_start = SECTOR + u64::from(layout.reserved_sectors) * SECTOR;
+    let fat = read_at(
+        &mut file,
+        fat_start,
+        ((layout.cluster_count + 2) * 4) as usize,
+    );
+    assert_eq!(
+        fat[8..]
+            .chunks_exact(4)
+            .filter(|entry| *entry == [0; 4])
+            .count(),
+        free_clusters as usize
+    );
     let original = read_at(&mut file, 0, (capacity + 2 * SECTOR) as usize);
 
     assert_eq!(
