@@ -1,5 +1,6 @@
 use crate::invalid;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 
 const HEADER_SIZE: usize = 208;
 const LOOKUP_RECORD_SIZE: usize = 50;
@@ -89,6 +90,37 @@ fn integrity_table_size(covered: u64, chunk_size: u32) -> io::Result<u32> {
         .ok_or_else(|| invalid("WIM integrity table length overflows"))
 }
 
+fn integrity_coverage(lookup_table: WimResource) -> io::Result<Range<u64>> {
+    let start = HEADER_SIZE as u64;
+    let end = if lookup_table == EMPTY_RESOURCE {
+        start
+    } else {
+        lookup_table
+            .offset
+            .checked_add(lookup_table.stored_size)
+            .filter(|&end| end >= start)
+            .ok_or_else(|| invalid("invalid WIM integrity coverage range"))?
+    };
+    Ok(start..end)
+}
+
+/// Iterate over absolute byte ranges covered by a WIM integrity table.
+/// The ranges start after the header and end at the lookup table end, excluding
+/// subsequent XML and integrity data. An absent lookup table yields no ranges.
+/// Rejects invalid coverage and chunk sizes that cannot fit an integrity table.
+pub fn wim_integrity_chunks(
+    lookup_table: WimResource,
+    chunk_size: u32,
+) -> io::Result<impl ExactSizeIterator<Item = Range<u64>>> {
+    let coverage = integrity_coverage(lookup_table)?;
+    let count = (integrity_table_size(coverage.end - coverage.start, chunk_size)? - 12) / 20;
+    let chunk_size = u64::from(chunk_size);
+    Ok((0..count).map(move |index| {
+        let start = coverage.start + u64::from(index) * chunk_size;
+        start..start + chunk_size.min(coverage.end - start)
+    }))
+}
+
 fn validate_integrity<R: Read + Seek>(source: &mut R, header: &WimHeader) -> io::Result<()> {
     let table = header.integrity;
     if table == EMPTY_RESOURCE {
@@ -100,23 +132,13 @@ fn validate_integrity<R: Read + Seek>(source: &mut R, header: &WimHeader) -> io:
     if table.stored_size < 12 {
         return Err(invalid("truncated WIM integrity table header"));
     }
-    let lookup_end = if header.lookup_table == EMPTY_RESOURCE {
-        HEADER_SIZE as u64
-    } else {
-        header
-            .lookup_table
-            .offset
-            .checked_add(header.lookup_table.stored_size)
-            .ok_or_else(|| invalid("invalid WIM integrity coverage range"))?
-    };
-    if table.offset < lookup_end {
+    let coverage = integrity_coverage(header.lookup_table)?;
+    if table.offset < coverage.end {
         return Err(invalid(
             "WIM integrity table starts before lookup table end",
         ));
     }
-    let covered = lookup_end
-        .checked_sub(HEADER_SIZE as u64)
-        .ok_or_else(|| invalid("invalid WIM integrity coverage range"))?;
+    let covered = coverage.end - coverage.start;
     source.seek(SeekFrom::Start(table.offset))?;
     let mut bytes = [0; 12];
     source.read_exact(&mut bytes).map_err(|error| {
@@ -364,11 +386,8 @@ fn layout_part(
         place(header.xml)?
     };
     let integrity = if integrity {
-        let covered = if lookup_table == EMPTY_RESOURCE {
-            0
-        } else {
-            lookup_table.offset + lookup_table.stored_size - HEADER_SIZE as u64
-        };
+        let coverage = integrity_coverage(lookup_table)?;
+        let covered = coverage.end - coverage.start;
         let size = u64::from(integrity_table_size(covered, INTEGRITY_CHUNK_SIZE)?);
         place(WimResource {
             flags: 0,
@@ -1066,6 +1085,75 @@ mod tests {
     }
 
     #[test]
+    fn integrity_chunks_cover_only_through_lookup_end() {
+        let mut file = split_fixture(&[(0, 20), (2, 10)]);
+        let mut xml = [0; 24];
+        resource(&mut xml, 0, 2, 8, 308, 8);
+        file.seek(SeekFrom::Start(72)).unwrap();
+        file.write_all(&xml).unwrap();
+        let parts = plan_wim_split_with_integrity(&mut file, 1000).unwrap();
+        let part = &parts[0];
+        assert_eq!(part.xml.offset, 338);
+        assert_eq!(part.integrity.offset, 346);
+        for (chunk_size, expected) in [
+            (130, std::iter::once(208..338).collect()),
+            (65, vec![208..273, 273..338]),
+            (60, vec![208..268, 268..328, 328..338]),
+            (131, std::iter::once(208..338).collect()),
+        ] {
+            let chunks = wim_integrity_chunks(part.lookup_table, chunk_size).unwrap();
+            assert_eq!(
+                chunks.len() as u32,
+                (integrity_table_size(130, chunk_size).unwrap() - 12) / 20
+            );
+            assert_eq!(chunks.collect::<Vec<_>>(), expected);
+        }
+        let mut chunks = wim_integrity_chunks(EMPTY_RESOURCE, 1).unwrap();
+        assert_eq!(chunks.len(), 0);
+        assert_eq!(chunks.next(), None);
+        assert_eq!(integrity_table_size(0, 1).unwrap(), 12);
+        assert!(wim_integrity_chunks(EMPTY_RESOURCE, 0).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_integrity_chunks() {
+        for (offset, stored_size, chunk_size) in [
+            (208, 0, 0),
+            (208, 1, 0),
+            (207, 0, 1),
+            (u64::MAX, 1, 1),
+            (208, u64::from((u32::MAX - 12) / 20) + 1, 1),
+        ] {
+            let lookup = WimResource {
+                offset,
+                stored_size,
+                ..EMPTY_RESOURCE
+            };
+            assert_eq!(
+                wim_integrity_chunks(lookup, chunk_size)
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        let count = (u32::MAX - 12) / 20;
+        let lookup = WimResource {
+            offset: 208,
+            stored_size: u64::from(count),
+            ..EMPTY_RESOURCE
+        };
+        let mut chunks = wim_integrity_chunks(lookup, 1).unwrap();
+        assert_eq!(chunks.len(), count as usize);
+        assert_eq!(chunks.next(), Some(208..209));
+        assert_eq!(
+            chunks.nth(count as usize - 2),
+            Some(207 + u64::from(count)..208 + u64::from(count))
+        );
+        assert_eq!(chunks.next(), None);
+    }
+
+    #[test]
     fn validates_optional_integrity_tables() {
         let mut absent = lookup_fixture();
         absent[124..148].fill(0);
@@ -1328,6 +1416,8 @@ mod tests {
             assert_eq!(parts.len(), 1);
             assert_eq!(parts[0].size_bytes, limit);
             assert_eq!(parts[0].integrity.stored_size, integrity_size);
+            let chunks = wim_integrity_chunks(parts[0].lookup_table, INTEGRITY_CHUNK_SIZE).unwrap();
+            assert_eq!(12 + 20 * chunks.len() as u64, integrity_size);
             assert_eq!(parts[0].integrity.offset, 208 + covered + 8);
             assert_eq!(
                 parts[0].lookup_table.offset + parts[0].lookup_table.stored_size,

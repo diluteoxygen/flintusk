@@ -23,7 +23,7 @@ pub use partition::{GptLayout, build_gpt, build_mbr};
 pub use wim::{
     WimHeader, WimResource, WimResourcePlacement, WimSplitPart, plan_wim_split,
     plan_wim_split_with_integrity, read_wim_header, validate_wim_integrity_table,
-    validate_wim_lookup_table,
+    validate_wim_lookup_table, wim_integrity_chunks,
 };
 
 #[derive(Debug, Clone, Copy)]
