@@ -3,6 +3,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 const HEADER_SIZE: usize = 208;
 const LOOKUP_RECORD_SIZE: usize = 50;
+const MAX_SPLIT_PLACEMENTS: u64 = 1_000_000;
 const RESOURCE_METADATA: u8 = 0x02;
 const RESOURCE_COMPRESSED: u8 = 0x04;
 const RESOURCE_SIZE_MASK: u64 = (1 << 56) - 1;
@@ -71,6 +72,8 @@ pub struct WimSplitPart {
 /// metadata in part one. Each part budgets the header, stored XML and one
 /// lookup record per placed resource. Boot metadata is represented by its
 /// lookup record; the original integrity table is not carried forward.
+/// Plans are limited to one million lookup records. A boot metadata resource
+/// must match a metadata lookup record.
 /// Part numbers are implicit (one-based), and lookup indices are zero-based.
 /// Restores the original stream position on success or error.
 pub fn plan_wim_split<R: Read + Seek>(
@@ -85,6 +88,9 @@ pub fn plan_wim_split<R: Read + Seek>(
 
 fn plan_split<R: Read + Seek>(source: &mut R, limit: u64) -> io::Result<Vec<WimSplitPart>> {
     let header = parse_header(source)?;
+    if header.lookup_table.stored_size / LOOKUP_RECORD_SIZE as u64 > MAX_SPLIT_PLACEMENTS {
+        return Err(invalid("too many WIM resource placements"));
+    }
     let overhead = (HEADER_SIZE as u64)
         .checked_add(header.xml.stored_size)
         .ok_or_else(|| invalid("WIM part overhead overflows"))?;
@@ -96,10 +102,16 @@ fn plan_split<R: Read + Seek>(source: &mut R, limit: u64) -> io::Result<Vec<WimS
         resources: Vec::new(),
     };
     let mut parts = vec![empty_part()];
+    let boot = header.boot_metadata;
+    let mut boot_matched =
+        header.boot_index == 0 && boot.stored_size == 0 && boot.original_size == 0;
     for metadata in [true, false] {
         visit_lookup(source, &header, |lookup_index, resource| {
             if (resource.flags & RESOURCE_METADATA != 0) != metadata {
                 return Ok(());
+            }
+            if metadata && boot.stored_size != 0 && resource == boot {
+                boot_matched = true;
             }
             let cost = resource
                 .stored_size
@@ -128,6 +140,9 @@ fn plan_split<R: Read + Seek>(source: &mut R, limit: u64) -> io::Result<Vec<WimS
             });
             Ok(())
         })?;
+        if !boot_matched {
+            return Err(invalid("WIM boot metadata has no matching lookup record"));
+        }
     }
     Ok(parts)
 }
@@ -392,13 +407,101 @@ mod tests {
 
     #[test]
     fn split_accounts_for_xml_in_each_part() {
-        let bytes = lookup_fixture();
+        let mut bytes = lookup_fixture();
+        resource(&mut bytes, 96, 2, 12, 256, 12);
         let mut file = fixture(&bytes, 2128);
         let parts = plan_wim_split(&mut file, 278).unwrap();
         assert_eq!(
             parts.iter().map(|p| p.size_bytes).collect::<Vec<_>>(),
             [278, 274]
         );
+    }
+
+    #[test]
+    fn split_bounds_total_placements() {
+        let count = 1_000_000;
+        let mut records = vec![(0, 1); count];
+        records[..count / 2].fill((2, 1));
+        let mut file = split_fixture(&records);
+        let parts = plan_wim_split(&mut file, 208 + 51 * 500_000).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].resources.len(), count / 2);
+        assert_eq!(parts[1].resources.len(), count / 2);
+        assert_eq!(
+            parts[1].resources.last().unwrap().lookup_index,
+            count as u64 - 1
+        );
+        assert_eq!(file.stream_position().unwrap(), 17);
+        records.push((0, 1));
+        let mut file = split_fixture(&records);
+        assert_eq!(
+            plan_wim_split(&mut file, u64::MAX).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(file.stream_position().unwrap(), 17);
+    }
+
+    #[test]
+    fn split_rejects_excessive_record_count_before_reading_records() {
+        let mut bytes = header();
+        bytes[72..148].fill(0);
+        let table_size = 50 * 1_000_001;
+        resource(&mut bytes, 48, 2, table_size, 208, table_size);
+        let mut file = fixture(&bytes, 208 + table_size);
+        let error = plan_wim_split(&mut file, u64::MAX).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "too many WIM resource placements");
+        assert_eq!(file.stream_position().unwrap(), 17);
+    }
+
+    #[test]
+    fn split_rejects_missing_or_mismatched_boot_metadata() {
+        for (flags, stored, offset, original) in [
+            (2, 12, 232, 12),
+            (2, 11, 256, 11),
+            (6, 12, 256, 12),
+            (2, 12, 256, 24),
+            (0, 12, 256, 12),
+            (0, 0, 0, 0),
+        ] {
+            let mut bytes = lookup_fixture();
+            resource(&mut bytes, 96, flags, stored, offset, original);
+            let mut file = fixture(&bytes, 2128);
+            assert_eq!(
+                plan_wim_split(&mut file, 1024).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+
+        let mut bytes = lookup_fixture();
+        resource(&mut bytes, 96, 0, 12, 256, 12);
+        resource(&mut bytes, 2028, 0, 12, 256, 12);
+        bytes[120..124].fill(0);
+        let mut file = fixture(&bytes, 2128);
+        assert_eq!(
+            plan_wim_split(&mut file, 1024).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(file.stream_position().unwrap(), 17);
+    }
+
+    #[test]
+    fn split_accepts_matching_boot_metadata() {
+        for (flags, original) in [(2, 12), (6, 24)] {
+            let mut bytes = lookup_fixture();
+            resource(&mut bytes, 96, flags, 12, 256, original);
+            resource(&mut bytes, 2028, flags, 12, 256, original);
+            let mut file = fixture(&bytes, 2128);
+            let parts = plan_wim_split(&mut file, 278).unwrap();
+            assert_eq!(parts.len(), 2);
+            assert_eq!(parts[0].resources[0].lookup_index, 0);
+            assert_eq!(
+                parts[0].resources[0].resource,
+                read_wim_header(&mut file).unwrap().boot_metadata
+            );
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
     }
 
     fn lookup_extents() -> crate::IsoFileExtents {
