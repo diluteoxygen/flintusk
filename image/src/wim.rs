@@ -154,7 +154,8 @@ struct PartPlacement {
 /// Plan whole lookup resources in ascending file offset order, reserving all
 /// image metadata in part one. Each part budgets the header, stored XML and one
 /// lookup record per placed resource. Boot metadata is represented by its
-/// lookup record; the original integrity table is not carried forward.
+/// lookup record. The original integrity table is structurally validated but
+/// is not carried forward.
 /// Plans are limited to one million lookup records. A boot metadata resource
 /// must match a metadata lookup record.
 /// Layout is header, file resources, image metadata, local lookup table, then XML.
@@ -181,6 +182,7 @@ pub fn plan_wim_split<R: Read + Seek>(
 
 fn plan_split<R: Read + Seek>(source: &mut R, limit: u64) -> io::Result<Vec<WimSplitPart>> {
     let header = parse_header(source)?;
+    validate_integrity(source, &header)?;
     if header.lookup_table.stored_size / LOOKUP_RECORD_SIZE as u64 > MAX_SPLIT_PLACEMENTS {
         return Err(invalid("too many WIM resource placements"));
     }
@@ -475,6 +477,7 @@ mod tests {
         let mut bytes = vec![0; 2128];
         bytes[..208].copy_from_slice(&header());
         resource(&mut bytes, 48, 2, 100, 2028, 100);
+        bytes[124..148].fill(0);
         for (at, flags, stored, original) in [(2028, 2, 12, 12), (2078, 4, 8, 32)] {
             resource(
                 &mut bytes,
@@ -866,7 +869,8 @@ mod tests {
 
     #[test]
     fn split_layout_exact_fit_and_multiple_parts() {
-        let mut file = fixture(&lookup_fixture(), 2128);
+        let bytes = integrity_fixture(32, 1, 1920, 32);
+        let mut file = fixture(&bytes, bytes.len() as u64);
         // Match the boot metadata record, retaining the XML and integrity resources.
         file.seek(SeekFrom::Start(96)).unwrap();
         let mut descriptor = [0; 24];
@@ -1020,6 +1024,43 @@ mod tests {
         let mut bytes = integrity_fixture(32, 1, 1920, 32);
         bytes.pop();
         check_integrity(&bytes, false);
+    }
+
+    fn reject_split_integrity(bytes: &mut [u8]) {
+        resource(bytes, 96, 2, 12, 256, 12);
+        let mut file = fixture(bytes, bytes.len() as u64);
+        assert_eq!(
+            plan_wim_split(&mut file, 336).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(file.stream_position().unwrap(), 17);
+        file.rewind().unwrap();
+        let mut actual = Vec::new();
+        file.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, bytes);
+    }
+
+    #[test]
+    fn split_rejects_early_integrity_offsets() {
+        for offset in [1000, 1996, 2028, 2127] {
+            let mut bytes = integrity_fixture(32, 1, 1920, 32);
+            if offset < 2028 {
+                bytes.copy_within(2128..2160, offset);
+            }
+            resource(&mut bytes, 124, 0, 32, offset as u64, 32);
+            reject_split_integrity(&mut bytes);
+        }
+    }
+
+    #[test]
+    fn split_rejects_zero_integrity_chunk_size() {
+        reject_split_integrity(&mut integrity_fixture(32, 1, 0, 32));
+    }
+
+    #[test]
+    fn split_rejects_mismatched_integrity_digest_counts() {
+        reject_split_integrity(&mut integrity_fixture(32, 1, 960, 32));
+        reject_split_integrity(&mut integrity_fixture(52, 2, 1920, 52));
     }
 
     #[test]
