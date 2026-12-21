@@ -95,7 +95,9 @@ struct PartPlacement {
 /// Layout is header, stored resources, local lookup table, then stored XML.
 /// Placements retain source descriptors and supply their part-local offsets.
 /// Each lookup record will use the containing part number. XML retains its
-/// source encoding; boot metadata points to its relocated record in part one.
+/// source encoding. A single-part plan retains the relocated boot metadata
+/// descriptor and index. Multipart plans clear both header fields while
+/// retaining the image metadata records in part one.
 /// Part numbers are implicit (one-based), and lookup indices are zero-based.
 /// Restores the original stream position on success or error.
 pub fn plan_wim_split<R: Read + Seek>(
@@ -167,12 +169,10 @@ fn plan_split<R: Read + Seek>(source: &mut R, limit: u64) -> io::Result<Vec<WimS
             return Err(invalid("WIM boot metadata has no matching lookup record"));
         }
     }
+    let retain_boot = parts.len() == 1;
     parts
         .into_iter()
-        .enumerate()
-        .map(|(index, part)| {
-            layout_part(&header, part.resources, part.size_bytes, index == 0, limit)
-        })
+        .map(|part| layout_part(&header, part.resources, part.size_bytes, retain_boot, limit))
         .collect()
 }
 
@@ -180,7 +180,7 @@ fn layout_part(
     header: &WimHeader,
     mut resources: Vec<WimResourcePlacement>,
     budget: u64,
-    first_part: bool,
+    retain_boot: bool,
     limit: u64,
 ) -> io::Result<WimSplitPart> {
     let mut offset = HEADER_SIZE as u64;
@@ -195,7 +195,7 @@ fn layout_part(
     for placement in &mut resources {
         let relocated = place(placement.resource)?;
         placement.destination_offset = relocated.offset;
-        if first_part
+        if retain_boot
             && placement.resource.stored_size != 0
             && placement.resource == header.boot_metadata
             && boot_metadata == EMPTY_RESOURCE
@@ -233,7 +233,7 @@ fn layout_part(
         lookup_table,
         xml,
         boot_metadata,
-        boot_index: if first_part { header.boot_index } else { 0 },
+        boot_index: if retain_boot { header.boot_index } else { 0 },
         integrity: EMPTY_RESOURCE,
     })
 }
@@ -509,6 +509,24 @@ mod tests {
     }
 
     #[test]
+    fn split_clears_boot_fields_in_all_multipart_headers() {
+        let mut bytes = lookup_fixture();
+        bytes[120..124].copy_from_slice(&1u32.to_le_bytes());
+        resource(&mut bytes, 96, 2, 12, 256, 12);
+        let mut file = fixture(&bytes, 2128);
+        let parts = plan_wim_split(&mut file, 278).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0].resources[0].resource,
+            read_wim_header(&mut file).unwrap().boot_metadata
+        );
+        for part in &parts {
+            assert_eq!(part.boot_index, 0);
+            assert_eq!(part.boot_metadata, EMPTY_RESOURCE);
+        }
+    }
+
+    #[test]
     fn split_layout_exact_fit_and_multiple_parts() {
         let mut file = fixture(&lookup_fixture(), 2128);
         // Match the boot metadata record, retaining the XML and integrity resources.
@@ -566,8 +584,8 @@ mod tests {
             assert_eq!(part.xml.offset + part.xml.stored_size, part.size_bytes);
             assert_eq!(part.integrity, EMPTY_RESOURCE);
         }
-        assert_eq!(parts[0].boot_metadata.offset, 208);
-        assert_eq!(parts[0].boot_index, 2);
+        assert_eq!(parts[0].boot_metadata, EMPTY_RESOURCE);
+        assert_eq!(parts[0].boot_index, 0);
         assert_eq!(parts[1].boot_metadata, EMPTY_RESOURCE);
         assert_eq!(parts[1].boot_index, 0);
     }
