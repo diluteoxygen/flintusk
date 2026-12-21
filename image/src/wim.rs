@@ -279,6 +279,51 @@ impl WimSplitPart {
         result
     }
 
+    /// Visit the original header's stored XML bytes in chunks of at most 64 KiB.
+    /// Check the source range and the relocated descriptor before visiting.
+    /// Absent XML yields no visits. A read or visitor error stops traversal,
+    /// possibly after earlier visits. Restores the stream position on success or error.
+    pub fn visit_xml_bytes<R: Read + Seek>(
+        &self,
+        source: &mut R,
+        mut visit: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let position = source.stream_position()?;
+        let result = (|| {
+            let xml = parse_header(source)?.xml;
+            let relocated = if xml.stored_size == 0 && xml.original_size == 0 {
+                EMPTY_RESOURCE
+            } else {
+                WimResource {
+                    offset: self.xml.offset,
+                    ..xml
+                }
+            };
+            if self.xml != relocated {
+                return Err(invalid("incompatible WIM XML descriptor"));
+            }
+            if relocated == EMPTY_RESOURCE {
+                return Ok(());
+            }
+            validate_resource_range(self.xml.offset, self.xml.stored_size, self.size_bytes)?;
+            if self.xml.offset < HEADER_SIZE as u64 {
+                return Err(invalid("WIM XML outside part data area"));
+            }
+            source.seek(SeekFrom::Start(xml.offset))?;
+            let mut buffer = [0; 64 * 1024];
+            let mut remaining = xml.stored_size;
+            while remaining != 0 {
+                let count = remaining.min(buffer.len() as u64) as usize;
+                source.read_exact(&mut buffer[..count])?;
+                visit(&buffer[..count])?;
+                remaining -= count as u64;
+            }
+            Ok(())
+        })();
+        source.seek(SeekFrom::Start(position))?;
+        result
+    }
+
     /// Return the Windows installation split filename for this part.
     pub fn install_filename(&self) -> io::Result<String> {
         if self.part_number == 0 || self.part_number > self.total_parts {
@@ -1106,6 +1151,159 @@ mod tests {
         assert_eq!(source.stream_position().unwrap(), 17);
         count = 0;
         let result = part.visit_resource_bytes(&mut source, |_, _| {
+            count += 1;
+            Err(io::Error::other("visitor stopped"))
+        });
+        assert_eq!(result.unwrap_err().to_string(), "visitor stopped");
+        assert_eq!(count, 1);
+        assert_eq!(source.stream_position().unwrap(), 17);
+    }
+
+    fn xml_fixture(bytes: &[u8]) -> std::fs::File {
+        let mut file = split_fixture(&[(0, 40), (0, 40)]);
+        let offset = file.metadata().unwrap().len();
+        let size = bytes.len() as u64;
+        let mut descriptor = [0; 24];
+        resource(&mut descriptor, 0, 6, size, offset, size * 2);
+        file.seek(SeekFrom::Start(72)).unwrap();
+        file.write_all(&descriptor).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(bytes).unwrap();
+        file.seek(SeekFrom::Start(17)).unwrap();
+        file
+    }
+
+    #[test]
+    fn split_xml_bytes_absent() {
+        for mut file in [split_fixture(&[]), xml_fixture(&[])] {
+            let parts = plan_wim_split(&mut file, 1024).unwrap();
+            assert_eq!(parts[0].xml, EMPTY_RESOURCE);
+            parts[0]
+                .visit_xml_bytes(&mut file, |_| panic!("unexpected XML"))
+                .unwrap();
+            assert_eq!(file.stream_position().unwrap(), 17);
+            let mut part = parts[0].clone();
+            part.xml.offset = 208;
+            assert_eq!(
+                part.visit_xml_bytes(&mut file, |_| panic!("unexpected XML"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
+    fn split_xml_bytes_multiple_buffers() {
+        let expected: Vec<u8> = (0..200_003).map(|i| (i % 251) as u8).collect();
+        let mut file = xml_fixture(&expected);
+        let source_xml = read_wim_header(&mut file).unwrap().xml;
+        for integrity in [false, true] {
+            let parts = plan_wim_split_with_budget(&mut file, 200_353, integrity).unwrap();
+            assert_eq!(parts.len(), 2);
+            for part in parts {
+                assert_ne!(part.xml.offset, source_xml.offset);
+                let mut actual = Vec::new();
+                let mut chunks = 0;
+                part.visit_xml_bytes(&mut file, |bytes| {
+                    assert!(!bytes.is_empty());
+                    assert!(bytes.len() <= 64 * 1024);
+                    actual.extend_from_slice(bytes);
+                    chunks += 1;
+                    Ok(())
+                })
+                .unwrap();
+                assert!(chunks > 1);
+                assert_eq!(actual, expected);
+                assert_eq!(file.stream_position().unwrap(), 17);
+            }
+        }
+    }
+
+    #[test]
+    fn split_xml_bytes_rejects_invalid_ranges() {
+        let mut file = xml_fixture(&[42; 8]);
+        let part = plan_wim_split(&mut file, 1024).unwrap().remove(0);
+        let length = file.metadata().unwrap().len();
+        for offset in [207, length - 7, u64::MAX] {
+            file.seek(SeekFrom::Start(80)).unwrap();
+            file.write_all(&offset.to_le_bytes()).unwrap();
+            file.seek(SeekFrom::Start(17)).unwrap();
+            assert_eq!(
+                part.visit_xml_bytes(&mut file, |_| panic!("unexpected XML"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
+    fn split_xml_bytes_rejects_descriptor_mismatches() {
+        let mut file = xml_fixture(&[42; 8]);
+        let part = plan_wim_split(&mut file, 1024).unwrap().remove(0);
+        for xml in [
+            EMPTY_RESOURCE,
+            WimResource {
+                flags: 2,
+                ..part.xml
+            },
+            WimResource {
+                stored_size: 7,
+                ..part.xml
+            },
+            WimResource {
+                original_size: 8,
+                ..part.xml
+            },
+            WimResource {
+                offset: 207,
+                ..part.xml
+            },
+            WimResource {
+                offset: part.size_bytes - 7,
+                ..part.xml
+            },
+            WimResource {
+                offset: u64::MAX,
+                ..part.xml
+            },
+        ] {
+            let invalid_part = WimSplitPart {
+                xml,
+                ..part.clone()
+            };
+            assert_eq!(
+                invalid_part
+                    .visit_xml_bytes(&mut file, |_| panic!("unexpected XML"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
+    fn split_xml_bytes_restores_cursor_on_read_and_visitor_errors() {
+        let file = xml_fixture(&vec![42; 70_000]);
+        let mut source = ShortRead {
+            readable_end: file.metadata().unwrap().len() - 1,
+            source: file,
+        };
+        let part = plan_wim_split(&mut source, 71_000).unwrap().remove(0);
+        let mut count = 0;
+        let result = part.visit_xml_bytes(&mut source, |_| {
+            count += 1;
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(count, 1);
+        assert_eq!(source.stream_position().unwrap(), 17);
+        count = 0;
+        let result = part.visit_xml_bytes(&mut source, |_| {
             count += 1;
             Err(io::Error::other("visitor stopped"))
         });
