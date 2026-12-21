@@ -1889,16 +1889,23 @@ fn assert_exact_uefi_x64_capacity(payload_len: usize, free_clusters: u32) {
 #[test]
 fn rejects_uefi_x64_extraction_with_insufficient_clusters_without_writes() {
     // Leave three clusters free: two for directories and one for the loader.
-    assert_insufficient_uefi_x64_capacity(513, 3);
+    assert_insufficient_uefi_x64_capacity(513, 3, false);
 }
 
 #[test]
 fn rejects_single_cluster_uefi_x64_extraction_with_insufficient_clusters_without_writes() {
-    assert_insufficient_uefi_x64_capacity(512, 2);
+    assert_insufficient_uefi_x64_capacity(512, 2, false);
 }
 
-fn assert_insufficient_uefi_x64_capacity(payload_len: usize, free_clusters: u32) {
-    use flintusk_image::{allocate_fat32, extract_uefi_x64_to_fat32, format_fat32};
+#[test]
+fn rejects_uefi_x64_extraction_with_existing_efi_and_one_free_cluster() {
+    assert_insufficient_uefi_x64_capacity(512, 1, true);
+}
+
+fn assert_insufficient_uefi_x64_capacity(payload_len: usize, free_clusters: u32, efi_exists: bool) {
+    use flintusk_image::{
+        allocate_fat32, create_fat32_directory, extract_uefi_x64_to_fat32, format_fat32,
+    };
     use std::io::{Seek, SeekFrom, Write};
 
     let mut source = tempfile::tempfile().unwrap();
@@ -1911,11 +1918,14 @@ fn assert_insufficient_uefi_x64_capacity(payload_len: usize, free_clusters: u32)
     let mut file = fixture(capacity + 2 * SECTOR);
     let layout = format_fat32(&mut file, SECTOR, capacity).unwrap();
     assert_eq!(layout.sectors_per_cluster, 1);
+    if efi_exists {
+        create_fat32_directory(&file, SECTOR, capacity, 2, "EFI").unwrap();
+    }
     allocate_fat32(
         &file,
         SECTOR,
         capacity,
-        u64::from(layout.cluster_count - free_clusters - 1) * SECTOR,
+        u64::from(layout.cluster_count - free_clusters - 1 - u32::from(efi_exists)) * SECTOR,
     )
     .unwrap();
     let fat_start = SECTOR + u64::from(layout.reserved_sectors) * SECTOR;
