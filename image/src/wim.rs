@@ -280,6 +280,9 @@ impl WimSplitPart {
     }
 
     fn validate_lookup_destination(&self) -> io::Result<()> {
+        if self.lookup_table.flags & !RESOURCE_METADATA != 0 {
+            return Err(invalid("unsupported WIM lookup table flags"));
+        }
         let resources = self.resources_in_destination_order()?;
         let lookup_size = (resources.len() as u64)
             .checked_mul(LOOKUP_RECORD_SIZE as u64)
@@ -1262,6 +1265,44 @@ mod tests {
                 );
                 assert_eq!(file.stream_position().unwrap(), 17);
             }
+        }
+    }
+
+    #[test]
+    fn split_lookup_records_rejects_destination_flags() {
+        for integrity in [false, true] {
+            let mut file = split_fixture(&[(2, 10), (0, 20), (4, 30)]);
+            let mut part = plan_wim_split_with_budget(&mut file, 1024, integrity)
+                .unwrap()
+                .remove(0);
+            part.lookup_table.flags |= RESOURCE_COMPRESSED;
+            let mut count = 0;
+            let result = part.visit_lookup_records(&mut file, |_, _| {
+                count += 1;
+                Ok(())
+            });
+            assert_eq!(count, 0);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(file.stream_position().unwrap(), 17);
+        }
+    }
+
+    #[test]
+    fn split_xml_bytes_rejects_lookup_destination_flags() {
+        for integrity in [false, true] {
+            let mut file = xml_fixture(&[42; 8]);
+            let mut part = plan_wim_split_with_budget(&mut file, 1024, integrity)
+                .unwrap()
+                .remove(0);
+            part.lookup_table.flags |= RESOURCE_COMPRESSED;
+            let mut count = 0;
+            let result = part.visit_xml_bytes(&mut file, |_| {
+                count += 1;
+                Ok(())
+            });
+            assert_eq!(count, 0);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(file.stream_position().unwrap(), 17);
         }
     }
 
