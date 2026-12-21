@@ -86,6 +86,19 @@ fn validate_integrity<R: Read + Seek>(source: &mut R, header: &WimHeader) -> io:
     if table.stored_size < 12 {
         return Err(invalid("truncated WIM integrity table header"));
     }
+    let lookup_end = header
+        .lookup_table
+        .offset
+        .checked_add(header.lookup_table.stored_size)
+        .ok_or_else(|| invalid("invalid WIM integrity coverage range"))?;
+    if table.offset < lookup_end {
+        return Err(invalid(
+            "WIM integrity table starts before lookup table end",
+        ));
+    }
+    let covered = lookup_end
+        .checked_sub(HEADER_SIZE as u64)
+        .ok_or_else(|| invalid("invalid WIM integrity coverage range"))?;
     source.seek(SeekFrom::Start(table.offset))?;
     let mut bytes = [0; 12];
     source.read_exact(&mut bytes).map_err(|error| {
@@ -108,12 +121,6 @@ fn validate_integrity<R: Read + Seek>(source: &mut R, header: &WimHeader) -> io:
     if length != expected_length || u64::from(length) != table.stored_size {
         return Err(invalid("inconsistent WIM integrity table length"));
     }
-    let covered = header
-        .lookup_table
-        .offset
-        .checked_add(header.lookup_table.stored_size)
-        .and_then(|end| end.checked_sub(HEADER_SIZE as u64))
-        .ok_or_else(|| invalid("invalid WIM integrity coverage range"))?;
     if covered.div_ceil(u64::from(chunk_size)) != u64::from(count) {
         return Err(invalid("inconsistent WIM integrity digest count"));
     }
@@ -970,6 +977,23 @@ mod tests {
         bytes.splice(2128..2128, [0; 100]);
         resource(&mut bytes, 124, 0, 52, 2228, 52);
         check_integrity(&bytes, true);
+    }
+
+    #[test]
+    fn integrity_table_must_start_at_or_after_lookup_end() {
+        for (offset, valid) in [
+            (1000, false),
+            (2028, false),
+            (2127, false),
+            (2128, true),
+            (2129, true),
+        ] {
+            let mut bytes = integrity_fixture(32, 1, 1920, 32);
+            bytes.resize(2161, 0);
+            bytes.copy_within(2128..2160, offset);
+            resource(&mut bytes, 124, 0, 32, offset as u64, 32);
+            check_integrity(&bytes, valid);
+        }
     }
 
     #[test]
