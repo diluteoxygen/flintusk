@@ -293,7 +293,8 @@ impl WimSplitPart {
         {
             return Err(invalid("inconsistent WIM lookup table size"));
         }
-        let end = integrity_coverage(self.lookup_table)?.end;
+        let coverage = integrity_coverage(self.lookup_table)?;
+        let end = coverage.end;
         let expected_end = if self.xml != EMPTY_RESOURCE {
             self.xml.offset
         } else if self.integrity != EMPTY_RESOURCE {
@@ -306,6 +307,24 @@ impl WimSplitPart {
             || (self.integrity != EMPTY_RESOURCE && end > self.integrity.offset)
         {
             return Err(invalid("invalid WIM lookup table placement"));
+        }
+        if self.integrity != EMPTY_RESOURCE {
+            if self.xml != EMPTY_RESOURCE
+                && self.xml.offset.checked_add(self.xml.stored_size) != Some(self.integrity.offset)
+            {
+                return Err(invalid("invalid WIM XML placement"));
+            }
+            let size = u64::from(integrity_table_size(
+                coverage.end - coverage.start,
+                INTEGRITY_CHUNK_SIZE,
+            )?);
+            if self.integrity.flags != 0
+                || self.integrity.stored_size != size
+                || self.integrity.original_size != size
+                || self.integrity.offset.checked_add(size) != Some(self.size_bytes)
+            {
+                return Err(invalid("invalid WIM integrity table placement"));
+            }
         }
         Ok(())
     }
@@ -371,10 +390,10 @@ impl WimSplitPart {
             if self.xml != relocated {
                 return Err(invalid("incompatible WIM XML descriptor"));
             }
+            self.validate_lookup_destination()?;
             if relocated == EMPTY_RESOURCE {
                 return Ok(());
             }
-            self.validate_lookup_destination()?;
             let xml_end = self
                 .xml
                 .offset
@@ -1304,6 +1323,81 @@ mod tests {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
             assert_eq!(file.stream_position().unwrap(), 17);
         }
+    }
+
+    fn assert_invalid_integrity_destination(mutate: impl Fn(&mut WimSplitPart)) {
+        let mut file = xml_fixture(&[42; 8]);
+        let mut part = plan_wim_split_with_budget(&mut file, 1024, true)
+            .unwrap()
+            .remove(0);
+        mutate(&mut part);
+        let mut count = 0;
+        let lookup = part.visit_lookup_records(&mut file, |_, _| {
+            count += 1;
+            Ok(())
+        });
+        let lookup_position = file.stream_position().unwrap();
+        let xml = part.visit_xml_bytes(&mut file, |_| {
+            count += 1;
+            Ok(())
+        });
+        assert_eq!(count, 0);
+        assert_eq!(lookup.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(xml.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(lookup_position, 17);
+        assert_eq!(file.stream_position().unwrap(), 17);
+    }
+
+    #[test]
+    fn split_rejects_integrity_destination_flags() {
+        assert_invalid_integrity_destination(|part| part.integrity.flags = RESOURCE_METADATA);
+    }
+
+    #[test]
+    fn split_rejects_integrity_destination_sizes() {
+        assert_invalid_integrity_destination(|part| part.integrity.original_size += 1);
+        assert_invalid_integrity_destination(|part| part.integrity.stored_size -= 1);
+        for delta in [1, 20] {
+            assert_invalid_integrity_destination(|part| {
+                part.integrity.stored_size += delta;
+                part.integrity.original_size += delta;
+                part.size_bytes += delta;
+            });
+        }
+    }
+
+    #[test]
+    fn split_rejects_integrity_destination_overflow() {
+        assert_invalid_integrity_destination(|part| {
+            part.integrity.stored_size = u64::MAX;
+            part.integrity.original_size = u64::MAX;
+            part.size_bytes = u64::MAX;
+        });
+        assert_invalid_integrity_destination(|part| {
+            part.integrity.offset = u64::MAX;
+            part.size_bytes = u64::MAX;
+        });
+    }
+
+    #[test]
+    fn split_rejects_integrity_destination_xml_overlap() {
+        assert_invalid_integrity_destination(|part| {
+            part.integrity.offset -= 1;
+            part.size_bytes -= 1;
+        });
+    }
+
+    #[test]
+    fn split_rejects_integrity_destination_xml_gap() {
+        assert_invalid_integrity_destination(|part| {
+            part.integrity.offset += 1;
+            part.size_bytes += 1;
+        });
+    }
+
+    #[test]
+    fn split_rejects_integrity_destination_trailing_gap() {
+        assert_invalid_integrity_destination(|part| part.size_bytes += 1);
     }
 
     #[test]
