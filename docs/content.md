@@ -2,18 +2,45 @@
 
 Deliver a working Rust implementation and its tests in one ZIP. Start with the complete WIM serializer, connect it to the ISO and FAT32 code, then expose the workflow through the CLI. Spend the available time on code, fixtures and failure handling. The acceptance case is a fragmented ISO containing a large `SOURCES/INSTALL.WIM` that becomes a complete, independently readable set of split files in a regular FAT32 image.
 
+## Start here on Windows
+
+Your job is to **write the implementation**, including regression tests and usable source files. A plan or audit alone is insufficient. Work through the numbered sections in order. Finish a usable library slice before adding front ends. Continue through the follow-on queue while time remains. Do not wait for feedback between stages. The receiving maintainer will review, compile, test and integrate each slice independently on Linux. You cannot push. This branch is only a brief and a pinned checkout. Never merge it into main.
+
+### Managed workstation
+
+1. Use only an approved workspace and permitted tools. If this checkout is already available, start reading it immediately. Otherwise use the PowerShell commands below if permitted. If Git is unavailable, an approved source archive of this exact branch also works. If neither is available, request the public source tree and identify the missing input. Never infer repository APIs from the brief alone.
+2. **No ISO download, Windows installation media, USB drive, admin access, WSL, Rust installation, terminal or running binaries is required.** Do not mount images, touch devices or partitions, run disk utilities, install software, change policy, disable protections or try alternate transfer routes around restrictions. No organization data, machine details, logs, account information or proprietary binaries in the result.
+3. If shell access is disabled, use the editor to read and write source. Use portable Rust paths and byte arrays or small generated streams in tests. No binary fixture files. A simulated ISO is a sequence of bytes constructed in test code. Use a virtual reader for large offsets. Do not create multi-gigabyte files, even sparse ones. Never use live device paths in tests. Test prohibited path syntax with pure functions.
+4. Create a separate deliverable folder outside the checkout in an approved location. Save each completed stage there immediately. Prefer UTF-8 source, relative paths and ordinary files. If ZIP creation is allowed, use the approved archive feature on the **contents** of that folder. If blocked, leave the same folder structure in place and report the restriction. Use only approved transfer channels. If editing is unavailable, return complete changed files labeled by relative path in batches, within applicable policies.
+5. Reserve the last portion of available time for reconciling shared files, checking imports and assembling the handoff. Keep a short progress section in MANIFEST.md with the last complete stage, next function, outstanding risks and missing checks. Resume there if interrupted. A smaller coherent implementation with complete source is more useful than unfinished changes across every crate.
+
+### Product and repository context
+
+Flintusk is a clean-room MIT OR Apache-2.0 Rust 2024 USB writer, Linux first with shared Windows support. Never copy Rufus or other implementations. The goals are safe target selection and measured write and verification performance. No speed claims without measurements. The checkout is version 0.1.0, in milestone M3. It is **not** a finished bootable-media creator. Use the checkout as the authority if a description here drifts.
+
+| Area | Existing work and boundaries |
+| --- | --- |
+| M0 | Cargo workspace, local checks, licenses. Inspect Cargo.toml, Cargo.lock and Makefile. Keep existing package names, locked dependencies and public APIs compatible. |
+| M1 | core/src/lib.rs holds device policy. platform/src/lib.rs exposes DeviceEnumerator, RawDevice and Formatter. Linux enumeration uses UDisks2 and sysfs. The CLI lists refusals. System disks, mounted media and fixed disks are refused by default. Future real writes require fresh checks, size and label confirmation and unprivileged UDisks2 OpenDevice descriptor passing on Linux. Never connect this assignment to real writes. |
+| M2 | image/src/lib.rs opens streams. writer/src/lib.rs and pipeline.rs handle safety, aligned writes, progress and verification. Inspect writer/tests/pipeline.rs and docs/benchmarks.md. Reuse behavior and avoid unrelated rewrites. Throughput, cancellation, ETA, direct I/O tuning, streaming archives and parallel BLAKE3 verification require separate measurements and tests. |
+| M3 | image/src/partition.rs builds partition data. iso.rs handles detection, directory lookup and extents. fat32.rs handles formatting and extraction. wim.rs plans and validates layouts and visits bytes. **Plans do not produce SWM files.** Close that gap first. The pinned source includes the integrity placement fixes. Later main changes may be absent. Do not pull or rebase. |
+| M4 | cli/src/main.rs exposes list, size and version. Preserve those behaviors. Add the regular-file workflow first. A future Slint GUI should consume the same progress, cancellation, refusal and result types. |
+| M5–M6 | Linux deb and AppImage packaging and a human hardware checklist precede Windows device work. Windows GNU compilation is already a gate. Windows as a development host does not authorize physical-drive work. Defer the device backend until M5 is merged and benchmark results exist. |
+
+Keep the public tree conventional. Write idiomatic Rust with small focused modules, concrete errors and comments only for non-obvious invariants. No attribution trailers, workflow notes, placeholder modules, artificial commits, unrelated formatting or changes to this file. No private configuration, telemetry, personal details or credentials. Separate implementation, tests and documentation by functional stage.
+
 ## Checkout and working limits
 
 Use this public branch for the assignment.
 
-```sh
+```powershell
 git clone --single-branch --branch assignment/windows-media https://github.com/diluteoxygen/flintusk.git
 cd flintusk
-git rev-parse HEAD^
-git diff --name-only HEAD^ HEAD
+git rev-parse HEAD
+git diff --name-only 5ce5fe8f9d43cb2d3d42c47308b4bb6df4330588 HEAD
 ```
 
-The implementation base is `5ce5fe8f9d43cb2d3d42c47308b4bb6df4330588`. The branch adds `docs/content.md` above that base. Check the parent and the changed paths before starting. If the branch has moved, use the pinned source from the checkout and record the discrepancy. Keep the assignment document out of the deliverable.
+The implementation base is `5ce5fe8f9d43cb2d3d42c47308b4bb6df4330588`. The branch adds `docs/content.md` above that base. If Git is available, verify that the only changed path since that commit is docs/content.md. If code differs, use the pinned source if available and record the discrepancy. For an archive without history, record that the base could not be independently verified. Keep the assignment document out of the deliverable.
 
 Read source, edit files and package the result. Compilation, formatting, linting, tests and interoperability checks are unavailable here. Mark all execution **UNRUN**. Use static review to check signatures, imports, ownership, platform guards, error paths and test expectations. Return the ZIP locally. Leave remote refs untouched.
 
@@ -66,6 +93,18 @@ Write runnable Rust tests using deterministic fixtures, in-memory streams and te
 - Compare output bytes from contiguous and fragmented ISO sources, including boundaries inside WIM headers, payloads, lookup records and XML. Test missing, ambiguous and malformed ISO paths.
 - Independently inspect FAT chains, both mirrors, FSInfo, directory entries, file sizes and payloads. Test existing and absent `SOURCES`, exact space and one cluster short, exact slots and one slot short, conflicting names, part 10, partition guards and injected failure at each metadata publication step. Verify retry after recovery and explicit failure when recovery itself fails.
 - Add CLI integration tests for successful plans and new images, invalid inputs, existing destinations and cleanup after failure. Preserve existing regression coverage.
+
+## 5. Continue with complete, independently applicable extensions
+
+Once stages 1–3 have their tests, use remaining time for these changes in order. Deliver code and tests for each completed extension. Keep intermediate snapshots so the first three stages can land even if later work needs revision. Do not let an uncertain format detail compromise an earlier stage.
+
+1. **Complete supported installation trees.** Add a bounded recursive ISO inventory, then a deterministic extraction plan and streaming executor. Preserve nested setup, boot, EFI, sources, language and support files. Replace only the selected oversized install image. Check path depth, total entries, sizes, cycles, duplicate extents, case collisions, version suffixes, invalid characters, path traversal, ambiguity and unsupported links. Never join untrusted ISO paths to host paths. Reject unsupported namespaces explicitly. Include fixtures for a valid full miniature tree and a failure late in traversal with unchanged output.
+2. **Expand FAT32 coverage.** Add checked multi-cluster directory growth and long filenames with stable short aliases, ordinal order, UTF-16 validation, terminators and checksum tests. Include a case crossing a directory cluster boundary, collisions with existing aliases and rollback after an injected short write. Only in this extension relax the earlier 8.3 rejection for part 10. Keep strict-mode rejection tests and add successful long-name round trips. Reject ambiguous paths before allocation.
+3. **Build whole disk images in files.** Compose the existing partition builders and FAT32 formatter with the extraction plan. Support explicit GPT or MBR selection, aligned offsets, partition bounds, correct EFI typing where applicable, backup GPT and guard regions. Add a read-only inspection command and independent byte-level tests including corrupt backup headers, undersized images and cancellation. For an isohybrid raw copy use the writer pipeline with a new regular file and read-back verification. Report the selected mode and reason. Never silently interpret an unknown format as a Windows installer.
+4. **Make the CLI usable end to end.** Share a typed operation plan, progress events and cancellation across CLI and library. Separate machine output from human progress. Test phase transitions, unknown totals, zero elapsed time, cancellation during finalization, flush failure, invalid flags, non-Unicode paths where supported, no-clobber races and offline help. On Windows reject reserved device names, alternate data streams, device namespaces and reparse-point hazards. Fail closed if safe file creation cannot be established. Do not promise atomic publication across unrelated files.
+5. **Finish remaining independent product work where feasible.** Implement and test a UI-independent Rust state machine for source selection, target refusal, confirmation, progress, cancel, verify and retry. Prevent stale confirmation after target identity or capacity changes. Add a separate Slint front end only if dependencies are already available and compatible. Keep all platform interactions behind injected fakes. Add concise CLI examples, a Linux package file manifest and a human-only testing checklist with explicit unverified items. No packaging execution, release, deployment or device backend. Record remaining work on optional Linux persistence, archive support and performance as gaps if outside the available dependencies.
+
+For every stage, trace an ordinary success, malformed input, insufficient space, mid-write failure and cancellation from entry point to cleanup. Preserve existing failing tests and fix the implementation. No fabricated compatibility, performance or test results. Put a table of completed, partial and deferred stages in the handoff. Identify every changed path and the earliest stage that needs it. Include complete intermediate files for later stages too. Keep verification commands as instructions for the receiving maintainer only.
 
 ## ZIP handoff
 
