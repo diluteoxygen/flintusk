@@ -1287,65 +1287,121 @@ mod tests {
         }
     }
 
-    #[test]
-    fn split_lookup_records_rejects_destination_flags() {
+    fn assert_invalid_destination(part: &WimSplitPart, file: &mut std::fs::File) {
+        let mut count = 0;
+        let lookup = part.visit_lookup_records(file, |_, _| {
+            count += 1;
+            Ok(())
+        });
+        assert_eq!(lookup.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(count, 0);
+        assert_eq!(file.stream_position().unwrap(), 17);
+
+        let xml = part.visit_xml_bytes(file, |_| {
+            count += 1;
+            Ok(())
+        });
+        assert_eq!(xml.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(count, 0);
+        assert_eq!(file.stream_position().unwrap(), 17);
+    }
+
+    fn assert_invalid_lookup_flags(mut file: std::fs::File) {
         for integrity in [false, true] {
-            let mut file = split_fixture(&[(2, 10), (0, 20), (4, 30)]);
             let mut part = plan_wim_split_with_budget(&mut file, 1024, integrity)
                 .unwrap()
                 .remove(0);
-            part.lookup_table.flags |= RESOURCE_COMPRESSED;
-            let mut count = 0;
-            let result = part.visit_lookup_records(&mut file, |_, _| {
-                count += 1;
-                Ok(())
-            });
-            assert_eq!(count, 0);
-            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
-            assert_eq!(file.stream_position().unwrap(), 17);
+            assert_eq!(part.lookup_table.flags, RESOURCE_METADATA);
+            part.validate_lookup_destination().unwrap();
+            for flags in [RESOURCE_COMPRESSED, RESOURCE_METADATA | RESOURCE_COMPRESSED] {
+                part.lookup_table.flags = flags;
+                assert_invalid_destination(&part, &mut file);
+            }
         }
+    }
+
+    #[test]
+    fn split_lookup_records_rejects_destination_flags() {
+        assert_invalid_lookup_flags(split_fixture(&[(2, 10), (0, 20), (4, 30)]));
     }
 
     #[test]
     fn split_xml_bytes_rejects_lookup_destination_flags() {
-        for integrity in [false, true] {
-            let mut file = xml_fixture(&[42; 8]);
-            let mut part = plan_wim_split_with_budget(&mut file, 1024, integrity)
-                .unwrap()
-                .remove(0);
-            part.lookup_table.flags |= RESOURCE_COMPRESSED;
-            let mut count = 0;
-            let result = part.visit_xml_bytes(&mut file, |_| {
-                count += 1;
-                Ok(())
-            });
-            assert_eq!(count, 0);
-            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
-            assert_eq!(file.stream_position().unwrap(), 17);
-        }
+        assert_invalid_lookup_flags(xml_fixture(&[42; 8]));
     }
 
     fn assert_invalid_integrity_destination(mutate: impl Fn(&mut WimSplitPart)) {
+        for mut file in [split_fixture(&[(0, 40), (0, 40)]), xml_fixture(&[42; 8])] {
+            let mut part = plan_wim_split_with_budget(&mut file, 1024, true)
+                .unwrap()
+                .remove(0);
+            mutate(&mut part);
+            assert_invalid_destination(&part, &mut file);
+        }
+    }
+
+    #[test]
+    fn split_integrity_destination_without_xml() {
+        let mut file = split_fixture(&[(0, 40), (0, 40)]);
+        let part = plan_wim_split_with_budget(&mut file, 1024, true)
+            .unwrap()
+            .remove(0);
+        assert_eq!(part.xml, EMPTY_RESOURCE);
+        assert_eq!(
+            part.integrity.offset,
+            part.lookup_table.offset + part.lookup_table.stored_size
+        );
+        let mut records = 0;
+        part.visit_lookup_records(&mut file, |_, _| {
+            records += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(records, 2);
+        assert_eq!(file.stream_position().unwrap(), 17);
+        part.visit_xml_bytes(&mut file, |_| panic!("unexpected XML"))
+            .unwrap();
+        assert_eq!(file.stream_position().unwrap(), 17);
+    }
+
+    #[test]
+    fn split_rejects_integrity_end_overflow() {
         let mut file = xml_fixture(&[42; 8]);
         let mut part = plan_wim_split_with_budget(&mut file, 1024, true)
             .unwrap()
             .remove(0);
-        mutate(&mut part);
-        let mut count = 0;
-        let lookup = part.visit_lookup_records(&mut file, |_, _| {
-            count += 1;
-            Ok(())
-        });
-        let lookup_position = file.stream_position().unwrap();
-        let xml = part.visit_xml_bytes(&mut file, |_| {
-            count += 1;
-            Ok(())
-        });
-        assert_eq!(count, 0);
-        assert_eq!(lookup.unwrap_err().kind(), io::ErrorKind::InvalidData);
-        assert_eq!(xml.unwrap_err().kind(), io::ErrorKind::InvalidData);
-        assert_eq!(lookup_position, 17);
-        assert_eq!(file.stream_position().unwrap(), 17);
+        assert_eq!(part.integrity.stored_size, 32);
+        assert_eq!(part.integrity.original_size, 32);
+        assert_eq!(
+            part.xml.offset,
+            part.lookup_table.offset + part.lookup_table.stored_size
+        );
+
+        // Only the synthetic destination can exceed the header's 56-bit XML size field.
+        part.size_bytes = u64::MAX;
+        part.integrity.offset = u64::MAX - part.integrity.stored_size;
+        part.xml.stored_size = part.integrity.offset - part.xml.offset;
+        part.xml.original_size = part.xml.stored_size;
+        part.validate_lookup_destination().unwrap();
+
+        part.xml.stored_size += 1;
+        part.xml.original_size += 1;
+        part.integrity.offset += 1;
+        assert_eq!(
+            part.xml.offset.checked_add(part.xml.stored_size),
+            Some(part.integrity.offset)
+        );
+        assert_eq!(
+            part.integrity
+                .offset
+                .checked_add(part.integrity.stored_size),
+            None
+        );
+        assert_eq!(
+            part.validate_lookup_destination().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_invalid_destination(&part, &mut file);
     }
 
     #[test]
@@ -1380,7 +1436,7 @@ mod tests {
     }
 
     #[test]
-    fn split_rejects_integrity_destination_xml_overlap() {
+    fn split_rejects_integrity_destination_overlap() {
         assert_invalid_integrity_destination(|part| {
             part.integrity.offset -= 1;
             part.size_bytes -= 1;
@@ -1388,7 +1444,7 @@ mod tests {
     }
 
     #[test]
-    fn split_rejects_integrity_destination_xml_gap() {
+    fn split_rejects_integrity_destination_gap() {
         assert_invalid_integrity_destination(|part| {
             part.integrity.offset += 1;
             part.size_bytes += 1;
