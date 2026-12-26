@@ -15,7 +15,7 @@ struct Target {
     write_limit: usize,
     synced: Cell<bool>,
     fail_sync: bool,
-    corrupt_read: bool,
+    corrupt_read_at: Option<usize>,
 }
 
 impl Target {
@@ -35,7 +35,7 @@ impl Target {
             write_limit: usize::MAX,
             synced: Cell::new(false),
             fail_sync: false,
-            corrupt_read: false,
+            corrupt_read_at: None,
         }
     }
 
@@ -57,8 +57,8 @@ impl Read for Target {
         assert!(self.synced.get());
         self.check_buffer(buf);
         let count = self.file.read(buf)?;
-        if self.corrupt_read && count > 0 {
-            buf[0] ^= 1;
+        if let Some(index) = self.corrupt_read_at.filter(|&index| index < count) {
+            buf[index] ^= 1;
         }
         Ok(count)
     }
@@ -174,8 +174,23 @@ fn sync_and_readback_errors_fail_the_write() {
     target.fail_sync = true;
     assert!(target.copy(b"abc", Options::default()).is_err());
     target.fail_sync = false;
-    target.corrupt_read = true;
+    target.corrupt_read_at = Some(0);
     assert!(target.copy(b"abc", Options::default()).is_err());
+}
+
+#[test]
+fn readback_detects_corruption_in_alignment_padding() {
+    let mut target = Target::new(512);
+    target.alignment = 512;
+    target.corrupt_read_at = Some(511);
+    let options = Options {
+        expected_bytes: Some(3),
+        alignment: target.alignment,
+        ..Options::default()
+    };
+    let error = target.copy(b"abc", options).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "verification failed");
 }
 
 #[test]
