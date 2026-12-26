@@ -12,6 +12,8 @@ struct Target {
     file: File,
     info: Device,
     alignment: usize,
+    read_limit: usize,
+    read_sizes: Vec<usize>,
     write_limit: usize,
     synced: Cell<bool>,
     fail_sync: bool,
@@ -32,6 +34,8 @@ impl Target {
                 removable: true,
             },
             alignment: 1,
+            read_limit: usize::MAX,
+            read_sizes: Vec::new(),
             write_limit: usize::MAX,
             synced: Cell::new(false),
             fail_sync: false,
@@ -56,7 +60,9 @@ impl Read for Target {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         assert!(self.synced.get());
         self.check_buffer(buf);
-        let count = self.file.read(buf)?;
+        let limit = buf.len().min(self.read_limit);
+        let count = self.file.read(&mut buf[..limit])?;
+        self.read_sizes.push(count);
         if let Some(index) = self.corrupt_read_at.filter(|&index| index < count) {
             buf[index] ^= 1;
         }
@@ -283,6 +289,34 @@ fn stops_before_retrying_an_unaligned_transfer() {
     };
     assert!(target.copy(b"image", options).is_err());
     assert_eq!(target.file.metadata().unwrap().len(), 511);
+}
+
+#[test]
+fn verification_rejects_unaligned_short_read_without_retrying() {
+    let mut target = Target::new(4096);
+    target.alignment = 4096;
+    target.read_limit = 511;
+    let options = Options {
+        alignment: target.alignment,
+        ..Options::default()
+    };
+    let error = target.copy(b"image", options).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(error.to_string(), "unaligned short read");
+    assert_eq!(target.read_sizes, [511]);
+}
+
+#[test]
+fn verification_retries_aligned_short_read() {
+    let mut target = Target::new(8192);
+    target.alignment = 4096;
+    target.read_limit = 4096;
+    let options = Options {
+        alignment: target.alignment,
+        ..Options::default()
+    };
+    assert_eq!(target.copy(&[1; 8192], options).unwrap(), 8192);
+    assert_eq!(target.read_sizes, [4096, 4096]);
 }
 
 #[test]
