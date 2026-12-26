@@ -257,13 +257,54 @@ fn rejects_empty_and_incorrectly_sized_streams() {
 }
 
 #[test]
-fn sync_and_readback_errors_fail_the_write() {
-    let mut target = Target::new(8);
+fn sync_failure_skips_verification_and_allows_retry() {
+    let data = b"abc";
+    let size = data.len() as u64;
+    let mut target = Target::new(size);
+    let cancel = AtomicBool::new(false);
     target.fail_sync = true;
-    assert!(target.copy(b"abc", Options::default()).is_err());
+    let error = write_image(
+        data.as_slice(),
+        &mut target,
+        Options::default(),
+        &cancel,
+        |progress| assert_ne!(progress.phase, Phase::Verifying),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(error.to_string(), "sync failed");
+    assert!(target.read_sizes.is_empty());
+
     target.fail_sync = false;
+    let mut verified = 0;
+    let written = write_image(
+        data.as_slice(),
+        &mut target,
+        Options::default(),
+        &cancel,
+        |progress| {
+            if progress.phase == Phase::Verifying {
+                verified = progress.bytes;
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(written, size);
+    assert_eq!(verified, size);
+    assert_eq!(target.read_sizes, [data.len()]);
+    target.file.rewind().unwrap();
+    let mut output = Vec::new();
+    target.file.read_to_end(&mut output).unwrap();
+    assert_eq!(output, data);
+}
+
+#[test]
+fn readback_detects_corruption_in_image_data() {
+    let mut target = Target::new(8);
     target.corrupt_read_at = Some(0);
-    assert!(target.copy(b"abc", Options::default()).is_err());
+    let error = target.copy(b"abc", Options::default()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "verification failed");
 }
 
 #[test]
