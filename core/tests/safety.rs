@@ -1,4 +1,4 @@
-use flintusk_core::Device;
+use flintusk_core::{AccessError, Device, Refusal};
 
 fn removable_drive() -> Device {
     Device {
@@ -15,6 +15,23 @@ fn removable_drive() -> Device {
 #[test]
 fn allows_unmounted_removable_drive() {
     assert!(removable_drive().refusal().is_none());
+}
+
+#[test]
+fn preserves_each_access_error_until_it_is_cleared() {
+    let mut drive = removable_drive();
+    for reason in [
+        AccessError::InUse,
+        AccessError::ReadOnly,
+        AccessError::Ignored,
+        AccessError::Inconsistent,
+    ] {
+        drive.unavailable = Some(reason);
+        assert_eq!(drive.refusal(), Some(Refusal::Unavailable(reason)));
+
+        drive.unavailable = None;
+        assert_eq!(drive.refusal(), None);
+    }
 }
 
 #[test]
