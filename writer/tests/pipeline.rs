@@ -4,12 +4,13 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use flintusk_core::Device;
+use flintusk_core::{AccessError, Device};
 use flintusk_platform::RawDevice;
 use flintusk_writer::{Options, Phase, write_image};
 
 struct Target {
     file: File,
+    io_calls: Cell<usize>,
     info: Device,
     alignment: usize,
     read_limit: usize,
@@ -25,6 +26,7 @@ impl Target {
     fn new(size_bytes: u64) -> Self {
         Self {
             file: tempfile::tempfile().unwrap(),
+            io_calls: Cell::new(0),
             info: Device {
                 id: "fixture".into(),
                 label: "TEST".into(),
@@ -60,6 +62,7 @@ impl Target {
 
 impl Read for Target {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.io_calls.set(self.io_calls.get() + 1);
         assert!(self.synced.get());
         self.check_buffer(buf);
         let limit = buf.len().min(self.read_limit);
@@ -74,18 +77,21 @@ impl Read for Target {
 
 impl Write for Target {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.io_calls.set(self.io_calls.get() + 1);
         self.check_buffer(buf);
         self.synced.set(false);
         self.file.write(&buf[..buf.len().min(self.write_limit)])
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.io_calls.set(self.io_calls.get() + 1);
         self.file.flush()
     }
 }
 
 impl Seek for Target {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.io_calls.set(self.io_calls.get() + 1);
         self.file.seek(pos)
     }
 }
@@ -96,6 +102,7 @@ impl RawDevice for Target {
     }
 
     fn sync_all(&self) -> io::Result<()> {
+        self.io_calls.set(self.io_calls.get() + 1);
         if self.fail_sync {
             return Err(io::Error::other("sync failed"));
         }
@@ -120,6 +127,75 @@ fn retries_short_writes_and_rejects_zero_writes() {
     assert_eq!(&data, b"abcdefgh");
     target.write_limit = 0;
     assert!(target.copy(b"x", Options::default()).is_err());
+}
+
+#[test]
+fn refuses_unavailable_targets_before_io_or_progress_and_verifies_after_clear() {
+    struct Source<'a> {
+        data: &'a [u8],
+        reads: &'a mut usize,
+    }
+
+    impl Read for Source<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            *self.reads += 1;
+            self.data.read(buf)
+        }
+    }
+
+    let data = b"image";
+    let size = data.len() as u64;
+    let cancel = AtomicBool::new(false);
+    for (access, message) in [
+        (AccessError::InUse, "in use"),
+        (AccessError::ReadOnly, "read-only"),
+        (AccessError::Ignored, "ignored by UDisks2"),
+        (AccessError::Inconsistent, "inconsistent device information"),
+    ] {
+        let mut target = Target::new(size);
+        target.info.unavailable = Some(access);
+        let mut reads = 0;
+        let mut callbacks = 0;
+        let error = write_image(
+            Source {
+                data,
+                reads: &mut reads,
+            },
+            &mut target,
+            Options::default(),
+            &cancel,
+            |_| callbacks += 1,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), message);
+        assert_eq!(reads, 0);
+        assert_eq!(target.io_calls.get(), 0);
+        assert_eq!(callbacks, 0);
+
+        target.info.unavailable = None;
+        let mut verified = 0;
+        let written = write_image(
+            data.as_slice(),
+            &mut target,
+            Options::default(),
+            &cancel,
+            |progress| {
+                if progress.phase == Phase::Verifying {
+                    verified = progress.bytes;
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(written, size);
+        assert_eq!(verified, size);
+        assert!(target.synced.get());
+        assert_eq!(target.read_sizes, [data.len()]);
+        target.file.rewind().unwrap();
+        let mut output = Vec::new();
+        target.file.read_to_end(&mut output).unwrap();
+        assert_eq!(output, data);
+    }
 }
 
 #[test]
