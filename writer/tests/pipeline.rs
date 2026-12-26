@@ -17,6 +17,7 @@ struct Target {
     write_limit: usize,
     synced: Cell<bool>,
     fail_sync: bool,
+    truncate_after_sync: Option<u64>,
     corrupt_read_at: Option<usize>,
 }
 
@@ -39,6 +40,7 @@ impl Target {
             write_limit: usize::MAX,
             synced: Cell::new(false),
             fail_sync: false,
+            truncate_after_sync: None,
             corrupt_read_at: None,
         }
     }
@@ -98,6 +100,10 @@ impl RawDevice for Target {
             return Err(io::Error::other("sync failed"));
         }
         self.file.sync_all()?;
+        if let Some(len) = self.truncate_after_sync {
+            assert_eq!(self.file.metadata()?.len(), self.info.size_bytes);
+            self.file.set_len(len)?;
+        }
         self.synced.set(true);
         Ok(())
     }
@@ -304,6 +310,44 @@ fn verification_rejects_unaligned_short_read_without_retrying() {
     assert_eq!(error.kind(), io::ErrorKind::Other);
     assert_eq!(error.to_string(), "unaligned short read");
     assert_eq!(target.read_sizes, [511]);
+}
+
+#[test]
+fn verification_rejects_immediate_eof() {
+    assert_premature_eof(0, &[]);
+}
+
+#[test]
+fn verification_rejects_eof_after_aligned_short_read() {
+    assert_premature_eof(4096, &[4096]);
+}
+
+fn assert_premature_eof(remaining_bytes: u64, reads_before_eof: &[usize]) {
+    let mut target = Target::new(8192);
+    target.alignment = 4096;
+    target.truncate_after_sync = Some(remaining_bytes);
+    let options = Options {
+        expected_bytes: Some(8192),
+        alignment: target.alignment,
+        ..Options::default()
+    };
+    let error = write_image(
+        &[1; 8192][..],
+        &mut target,
+        options,
+        &AtomicBool::new(false),
+        |progress| {
+            if progress.phase == Phase::Verifying {
+                assert!(progress.bytes < 8192);
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    let (reads, eof) = target.read_sizes.split_at(reads_before_eof.len());
+    assert_eq!(reads, reads_before_eof);
+    assert!(!eof.is_empty());
+    assert!(eof.iter().all(|&size| size == 0));
 }
 
 #[test]
