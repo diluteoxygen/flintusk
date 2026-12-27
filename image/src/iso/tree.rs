@@ -249,6 +249,21 @@ mod tests {
     }
 
     #[test]
+    fn primary_root_rejects_extended_attributes() {
+        let mut image = iso(b"install", false);
+        let root = &mut image[16 * 2048 + 156..][..34];
+        root[1] = 1;
+        root[2..6].copy_from_slice(&17u32.to_le_bytes());
+        root[6..10].copy_from_slice(&17u32.to_be_bytes());
+
+        let mut source = Cursor::new(image);
+        source.set_position(73);
+        let error = crate::iso::read_iso_root(&mut source).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(source.position(), 73);
+    }
+
+    #[test]
     fn valid_nested_and_root_dots_do_not_change_inventory() {
         let expected = read_iso_tree(&mut Cursor::new(iso(b"install", false))).unwrap();
         let mut image = nested(&[(0, 21, 2048), (1, 20, 2048)]);
