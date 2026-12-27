@@ -54,7 +54,54 @@ impl Stamp {
     }
 }
 
+#[cfg(any(windows, test))]
+#[derive(PartialEq)]
+#[repr(C)]
+struct FileIdentity {
+    volume: u64,
+    id: [u8; 16],
+}
+
+#[cfg(windows)]
+fn windows_identity(file: &File) -> io::Result<FileIdentity> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: RawHandle,
+            class: i32,
+            buffer: *mut FileIdentity,
+            size: u32,
+        ) -> i32;
+    }
+
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    let mut identity = FileIdentity {
+        volume: 0,
+        id: [0; 16],
+    };
+    // SAFETY: file owns the live handle and the buffer matches FILE_ID_INFO.
+    let success = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_ID_INFO_CLASS,
+            &mut identity,
+            size_of::<FileIdentity>() as u32,
+        )
+    };
+    if success == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(identity)
+}
+
+#[cfg(test)]
+type IdentityQuery = Box<dyn Fn(&File) -> io::Result<FileIdentity>>;
+
 struct Source {
+    #[cfg(test)]
+    identity: Option<IdentityQuery>,
     file: File,
     path: PathBuf,
     stamp: Stamp,
@@ -134,6 +181,8 @@ impl Source {
         let stamp = Stamp::read(file.metadata()?)?;
         let gpt = layout(&mut file, path, stamp.bytes)?;
         let mut source = Self {
+            #[cfg(test)]
+            identity: None,
             file,
             path: path.to_owned(),
             stamp,
@@ -149,6 +198,23 @@ impl Source {
             || Stamp::read(fs::symlink_metadata(&self.path)?)? != self.stamp
         {
             return Err(invalid("source changed during operation"));
+        }
+        #[cfg(test)]
+        if let Some(query) = &self.identity {
+            return self.check_identity(query);
+        }
+        #[cfg(windows)]
+        self.check_identity(windows_identity)?;
+        Ok(())
+    }
+
+    #[cfg(any(windows, test))]
+    fn check_identity(&self, query: impl Fn(&File) -> io::Result<FileIdentity>) -> io::Result<()> {
+        let reopened = open_flash_source(&self.path)?;
+        let retained = query(&self.file)?;
+        let current = query(&reopened)?;
+        if retained.id == [0; 16] || retained.volume == 0 || retained != current {
+            return Err(invalid("source identity changed or unavailable"));
         }
         Ok(())
     }
