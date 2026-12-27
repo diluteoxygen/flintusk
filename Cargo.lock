@@ -413,6 +413,8 @@ dependencies = [
  "flintusk-core",
  "flintusk-image",
  "flintusk-platform",
+ "flintusk-writer",
+ "tempfile",
 ]
 
 [[package]]

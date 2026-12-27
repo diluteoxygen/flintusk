@@ -3,7 +3,14 @@ use flintusk_core::Device;
 use flintusk_image::RawImage;
 #[cfg(target_os = "linux")]
 use flintusk_platform::{DeviceEnumerator, LinuxDevices};
-use std::{env, path::Path, process::ExitCode};
+use std::{
+    env,
+    io::{self, Write},
+    path::Path,
+    process::ExitCode,
+};
+
+mod media;
 
 #[cfg(target_os = "linux")]
 fn device_line(device: &Device) -> String {
@@ -21,36 +28,42 @@ fn device_line(device: &Device) -> String {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    match args.as_slice() {
-        [flag] if flag == "--version" => println!("flintusk {}", env!("CARGO_PKG_VERSION")),
+    let result = match args.as_slice() {
+        [flag] if flag == "--version" => {
+            writeln!(io::stdout(), "flintusk {}", env!("CARGO_PKG_VERSION"))
+        }
+        [flag] if flag == "--help" => write!(io::stdout(), "{}", media::usage()),
         #[cfg(target_os = "linux")]
         [command] if command == "list" => match LinuxDevices.enumerate() {
             Ok(devices) => {
-                for device in devices {
-                    println!("{}", device_line(&device));
-                }
+                let mut out = io::stdout().lock();
+                devices
+                    .iter()
+                    .try_for_each(|device| writeln!(out, "{}", device_line(device)))
             }
             Err(error) => {
-                eprintln!("Cannot list devices: {error}");
+                let _ = writeln!(io::stderr(), "Cannot list devices: {error}");
                 return ExitCode::FAILURE;
             }
         },
         [command, path] if command == "size" => match RawImage::inspect(Path::new(path)) {
-            Ok(image) => println!("{}", image.size_bytes),
+            Ok(image) => writeln!(io::stdout(), "{}", image.size_bytes),
             Err(error) => {
-                eprintln!("{}: {error}", Path::new(path).display());
+                let _ = writeln!(io::stderr(), "{}: {error}", Path::new(path).display());
                 return ExitCode::FAILURE;
             }
         },
         _ => {
-            let list = if cfg!(target_os = "linux") {
-                "list | "
-            } else {
-                ""
+            let Some(command) = media::parse(&args) else {
+                let _ = write!(io::stderr(), "{}", media::usage());
+                return ExitCode::from(2);
             };
-            eprintln!("Usage: flintusk {list}size <raw-image> | --version");
-            return ExitCode::from(2);
+            command.run()
         }
+    };
+    if let Err(error) = result {
+        let _ = writeln!(io::stderr(), "flintusk: {error}");
+        return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }
