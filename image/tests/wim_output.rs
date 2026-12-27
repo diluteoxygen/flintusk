@@ -130,6 +130,44 @@ impl MediaObserver for Watch {
 }
 
 #[test]
+fn unreferenced_metadata_keeps_its_record_but_has_no_image_number() {
+    let mut input = wim(&[(2, 4), (2, 8), (0, 20)]);
+    let table = number(&input, 56, 8) as usize;
+    input[table + 26..table + 30].fill(0);
+    input[44] = 1;
+    input.copy_within(table + 50..table + 74, 96);
+    input[120] = 1;
+
+    for (limit, parts) in [(398, 1), (328, 2)] {
+        let mut source = Cursor::new(&input);
+        let plan = plan_wim_output(&mut source, limit, GUID).unwrap();
+        let mut sink = Memory::default();
+        let written = write_wim_split(&mut source, limit, GUID, &mut sink, &mut ()).unwrap();
+        assert_eq!(written, plan);
+        assert_eq!(sink.bytes.len(), parts);
+        let first = &sink.bytes[0];
+        let lookup = number(first, 56, 8) as usize;
+        assert_eq!(number(first, 44, 4), 1);
+        assert_eq!(number(first, lookup + 26, 4), 0);
+        assert_eq!(number(first, lookup + 76, 4), 4);
+        if parts == 1 {
+            assert_eq!(number(first, 104, 8), 232);
+            assert_eq!(number(first, 120, 4), 1);
+            assert_eq!(&first[96..120], &first[lookup + 50..lookup + 74]);
+        } else {
+            assert_eq!(first[96..124], [0; 28]);
+        }
+    }
+
+    input.copy_within(table..table + 24, 96);
+    let mut source = Cursor::new(&input);
+    assert!(plan_wim_output(&mut source, 398, GUID).is_err());
+    input[96..124].fill(0);
+    input[44] = 2;
+    assert!(plan_wim_output(&mut Cursor::new(input), 398, GUID).is_err());
+}
+
+#[test]
 fn golden_relocation_and_hard_limits() {
     let mut original = wim(&[(0, 20), (2, 10)]);
     original[96] = 10;

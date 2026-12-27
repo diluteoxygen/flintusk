@@ -1,6 +1,6 @@
 use super::{
     EMPTY_RESOURCE, HEADER_FLAG_SPANNED, HEADER_SIZE, RESOURCE_COMPRESSED, RESOURCE_METADATA,
-    RESOURCE_SIZE_MASK, WimHeader, WimResource, WimSplitPart, lookup_record_count, plan_wim_split,
+    RESOURCE_SIZE_MASK, WimHeader, WimResource, WimSplitPart, lookup_record_count, plan_split,
     read_wim_header, validate_resource_range,
 };
 use crate::invalid;
@@ -129,9 +129,10 @@ impl PreparedSplit {
         }
         validate_settings(&header)?;
         let length = source.seek(SeekFrom::End(0))?;
-        let parts = plan_wim_split(source, limit)?;
+        let mut referenced = Vec::new();
+        let parts = plan_split(source, limit, false, |count| referenced.push(count != 0))?;
         header.guid = guid;
-        let manifest = validate(&header, &parts, length, limit)?;
+        let manifest = validate(&header, &parts, &referenced, length, limit)?;
         validate_chunk_tables(source, &header, &parts)?;
         Ok(Self {
             header,
@@ -298,12 +299,16 @@ fn validate_chunk_tables<R: Read + Seek>(
 fn validate(
     header: &WimHeader,
     parts: &[WimSplitPart],
+    referenced: &[bool],
     length: u64,
     limit: u64,
 ) -> io::Result<WimManifest> {
     let count = lookup_record_count(header)?;
     if count > super::MAX_SPLIT_PLACEMENTS || parts.is_empty() || parts.len() > u16::MAX as usize {
         return Err(invalid("WIM output exceeds placement or part limits"));
+    }
+    if referenced.len() as u64 != count {
+        return Err(invalid("inconsistent WIM reference counts"));
     }
     let mut seen = vec![false; count as usize];
     let mut ranges = Vec::with_capacity(seen.len() + 3);
@@ -361,6 +366,11 @@ fn validate(
             if resource.flags & RESOURCE_METADATA != 0 {
                 if index != 0 || resource.stored_size == 0 {
                     return Err(invalid("invalid WIM image metadata placement"));
+                }
+                // Deleted images can leave metadata in the lookup table. Preserve
+                // those records without assigning them an image number.
+                if !referenced[placement.lookup_index as usize] {
+                    continue;
                 }
                 metadata += 1;
                 if metadata == header.boot_index {
@@ -442,7 +452,7 @@ fn encode_header(header: &WimHeader, part: &WimSplitPart) -> io::Result<[u8; HEA
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wim::{LOOKUP_RECORD_SIZE, plan_wim_split_with_integrity};
+    use crate::wim::{LOOKUP_RECORD_SIZE, plan_wim_split, plan_wim_split_with_integrity};
     use std::io::Cursor;
 
     #[test]
@@ -465,9 +475,9 @@ mod tests {
         let mut input = Cursor::new(bytes);
         let header = read_wim_header(&mut input).unwrap();
         let plan = plan_wim_split(&mut input, 500).unwrap();
-        validate(&header, &plan, 312, 500).unwrap();
+        validate(&header, &plan, &[false; 2], 312, 500).unwrap();
         let integrity = plan_wim_split_with_integrity(&mut input, 500).unwrap();
-        assert!(validate(&header, &integrity, 312, 500).is_err());
+        assert!(validate(&header, &integrity, &[false; 2], 312, 500).is_err());
         for mutation in 0..7 {
             let mut bad = plan.clone();
             let part = &mut bad[0];
@@ -480,7 +490,7 @@ mod tests {
                 5 => part.flags = HEADER_FLAG_SPANNED,
                 _ => part.size_bytes += 1,
             }
-            assert!(validate(&header, &bad, 312, 500).is_err());
+            assert!(validate(&header, &bad, &[false; 2], 312, 500).is_err());
         }
     }
 }
