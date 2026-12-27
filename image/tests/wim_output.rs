@@ -168,6 +168,71 @@ fn unreferenced_metadata_keeps_its_record_but_has_no_image_number() {
 }
 
 #[test]
+fn zero_reference_and_digest_changes_after_planning_abort_the_set() {
+    struct Changing {
+        data: Cursor<Vec<u8>>,
+        change: usize,
+    }
+    impl Seek for Changing {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.data.seek(pos)
+        }
+    }
+    impl Read for Changing {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            // The first payload read happens after planning, before lookup serialization.
+            if self.data.position() == 208 {
+                self.data.get_mut()[self.change] ^= 1;
+            }
+            self.data.read(bytes)
+        }
+    }
+    let mut input = wim(&[(2, 4), (2, 8), (0, 20)]);
+    let table = number(&input, 56, 8) as usize;
+    input[table + 26..table + 30].fill(0);
+    input[44] = 1;
+    input.copy_within(table + 50..table + 74, 96);
+    input[120] = 1;
+    for change in [table + 26, table + 50 + 30, table + 100 + 49] {
+        let mut source = Changing {
+            data: Cursor::new(input.clone()),
+            change,
+        };
+        source.data.set_position(17);
+        let mut sink = Memory::default();
+        let error = write_wim_split(&mut source, 328, GUID, &mut sink, &mut ()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(source.data.position(), 17);
+        assert_eq!(sink.events.last(), Some(&"abandon"));
+        assert!(sink.bytes.is_empty());
+    }
+}
+
+#[test]
+fn xpress_retains_stored_bytes_and_rejects_unsupported_compression() {
+    let mut input = wim(&[(6, 9), (4, 22)]);
+    input[16..20].copy_from_slice(&0x20002u32.to_le_bytes());
+    let mut sink = Memory::default();
+    write_wim_split(&mut Cursor::new(&input), 288, GUID, &mut sink, &mut ()).unwrap();
+    assert_eq!(sink.bytes.len(), 2);
+    for (index, bytes) in sink.bytes.iter().enumerate() {
+        assert_eq!(number(bytes, 16, 4), 0x2000a);
+        assert_eq!(&bytes[24..40], &GUID);
+        assert_eq!(number(bytes, 40, 2), index as u64 + 1);
+        let table = number(bytes, 56, 8) as usize;
+        assert_eq!(number(bytes, table + 24, 2), index as u64 + 1);
+        let expected = if index == 0 {
+            &input[208..217]
+        } else {
+            &input[217..239]
+        };
+        assert_eq!(&bytes[208..table], expected);
+    }
+    input[16..20].copy_from_slice(&0x80002u32.to_le_bytes());
+    reject_preflight(input, 288);
+}
+
+#[test]
 fn golden_relocation_and_hard_limits() {
     let mut original = wim(&[(0, 20), (2, 10)]);
     original[96] = 10;
@@ -516,6 +581,158 @@ impl MediaObserver for Stop {
     fn cancelled(&self) -> bool {
         self.0.try_exists().unwrap()
     }
+}
+
+#[test]
+fn staging_rejects_a_noncanonical_part_name_before_creating_the_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("parts");
+    for name in ["install1.swm", "install00.swm", "install2.swm"] {
+        let mut sink = WimDirectory::new(&output);
+        let bad = WimFile {
+            name: name.into(),
+            part_number: 1,
+            size_bytes: 286,
+        };
+        assert_eq!(sink.stage(&bad).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert!(!output.try_exists().unwrap());
+    }
+}
+
+#[test]
+fn same_length_staged_part_corruption_prevents_publication() {
+    struct Corrupt {
+        part: std::path::PathBuf,
+        offset: u64,
+        phase: MediaPhase,
+    }
+    impl MediaObserver for Corrupt {
+        fn progress(&mut self, event: MediaProgress) {
+            assert_ne!(event.phase, MediaPhase::Published);
+            if event.phase == self.phase && Some(event.bytes) == event.total {
+                let mut file = fs::OpenOptions::new().write(true).open(&self.part).unwrap();
+                file.seek(SeekFrom::Start(self.offset)).unwrap();
+                file.write_all(&[0xff]).unwrap();
+            }
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("parts");
+    for phase in [MediaPhase::Writing, MediaPhase::Finalizing] {
+        for offset in [24, 40, 42, 56, 148, 228 + 24, 228 + 49] {
+            let mut sink = WimDirectory::new(&output);
+            let mut corrupt = Corrupt {
+                part: output.join("install2.swm.partial"),
+                offset,
+                phase,
+            };
+            let mut source = Cursor::new(wim(&[(2, 10), (0, 20)]));
+            let error =
+                write_wim_split(&mut source, 286, GUID, &mut sink, &mut corrupt).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert!(!output.try_exists().unwrap());
+        }
+    }
+}
+
+#[test]
+fn moving_a_checked_sibling_during_first_part_validation_blocks_publication() {
+    struct MoveLate {
+        sibling: std::path::PathBuf,
+        moved: std::path::PathBuf,
+        polls: std::cell::Cell<usize>,
+    }
+
+    impl MediaObserver for MoveLate {
+        fn cancelled(&self) -> bool {
+            if self.sibling.try_exists().unwrap() {
+                // The first part has a loop poll, a sibling lookup poll, then
+                // its own lookup poll after the sibling passed validation.
+                self.polls.set(self.polls.get() + 1);
+                if self.polls.get() == 3 {
+                    fs::rename(&self.sibling, &self.moved).unwrap();
+                }
+            }
+            false
+        }
+
+        fn progress(&mut self, event: MediaProgress) {
+            assert_ne!(event.phase, MediaPhase::Published);
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("parts");
+    let mut observer = MoveLate {
+        sibling: output.join("install2.swm"),
+        moved: temp.path().join("outside.swm"),
+        polls: std::cell::Cell::new(0),
+    };
+    let mut sink = WimDirectory::new(&output);
+    let mut source = Cursor::new(wim(&[(2, 10), (0, 20)]));
+    let error = write_wim_split(&mut source, 286, GUID, &mut sink, &mut observer).unwrap_err();
+    assert!(error.to_string().contains("uncertain"));
+    assert!(!output.try_exists().unwrap());
+    assert_eq!(fs::metadata(&observer.moved).unwrap().len(), 286);
+}
+
+#[test]
+fn a_missing_published_sibling_makes_cancellation_uncertain() {
+    struct Move(std::path::PathBuf, std::path::PathBuf);
+    impl MediaObserver for Move {
+        fn cancelled(&self) -> bool {
+            if self.0.try_exists().unwrap() {
+                fs::rename(&self.0, &self.1).unwrap();
+                return true;
+            }
+            false
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("parts");
+    let moved = temp.path().join("outside.swm");
+    let mut sink = WimDirectory::new(&output);
+    let mut stop = Move(output.join("install2.swm"), moved.clone());
+    let mut source = Cursor::new(wim(&[(2, 10), (0, 20)]));
+    let error = write_wim_split(&mut source, 286, GUID, &mut sink, &mut stop).unwrap_err();
+    assert!(error.to_string().contains("uncertain"));
+    assert_ne!(error.kind(), ErrorKind::Interrupted);
+    assert!(!output.try_exists().unwrap());
+    assert_eq!(fs::metadata(moved).unwrap().len(), 286);
+}
+
+#[test]
+fn rollback_never_unlinks_a_competitor_after_part_publication() {
+    struct Rival(std::path::PathBuf);
+    impl MediaObserver for Rival {
+        fn cancelled(&self) -> bool {
+            let second = self.0.join("install2.swm");
+            if second.try_exists().unwrap() {
+                fs::rename(&second, self.0.join("moved")).unwrap();
+                fs::write(second, b"other final").unwrap();
+                fs::write(self.0.join("install2.swm.partial"), b"other temporary").unwrap();
+                return true;
+            }
+            false
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("parts");
+    let mut sink = WimDirectory::new(&output);
+    let mut rival = Rival(output.clone());
+    let mut source = Cursor::new(wim(&[(2, 10), (0, 20)]));
+    let error = write_wim_split(&mut source, 286, GUID, &mut sink, &mut rival).unwrap_err();
+    assert!(error.to_string().contains("uncertain"));
+    assert_eq!(
+        fs::read(output.join("install2.swm")).unwrap(),
+        b"other final"
+    );
+    assert_eq!(
+        fs::read(output.join("install2.swm.partial")).unwrap(),
+        b"other temporary"
+    );
+    assert!(!output.join("install.swm.partial").try_exists().unwrap());
+    assert!(!output.join("install.swm").try_exists().unwrap());
 }
 
 #[test]

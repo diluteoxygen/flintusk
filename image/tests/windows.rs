@@ -346,6 +346,72 @@ fn large_iso_with(tail: u32, adjust: impl FnOnce(&mut [u8])) -> VirtualIso {
 }
 
 #[test]
+fn extraction_rejects_hybrid_or_shadowed_windows_paths_before_formatting() {
+    use flintusk_image::{DiskFormat, WindowsFiles, create_windows_image};
+
+    for fault in 0..5 {
+        let mut data = iso(&wim(&[(2, 10)]), false);
+        match fault {
+            0 => {
+                data[450] = 0x17;
+                data[458] = 192;
+                data[510..512].copy_from_slice(&[0x55, 0xaa]);
+                assert_eq!(
+                    flintusk_image::detect_iso(&mut Cursor::new(&data)).unwrap(),
+                    flintusk_image::IsoLayout::Hybrid
+                );
+            }
+            1 => add(&mut data, 18, b"Sources", 29, 2048, 2),
+            2 => add(&mut data, 19, b"install.wim", 29, 32, 0),
+            3 => add(&mut data, 19, b"boot.WIM;1", 29, 32, 0),
+            _ => add(&mut data, 21, b"bootX64.efi", 29, 32, 0),
+        }
+        let mut source = Cursor::new(data);
+        source.set_position(37);
+        let mut config = WindowsOptions::new([9; 16]);
+        config.files = WindowsFiles::WithBoot;
+        let mut output = tempfile::tempfile().unwrap();
+        assert!(plan_windows_media(&mut source, config).is_err());
+        let error = create_windows_image(
+            &mut source,
+            &mut output,
+            CAPACITY,
+            DiskFormat::Volume,
+            config,
+            &mut (),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(source.position(), 37);
+        assert_eq!(output.metadata().unwrap().len(), 0);
+    }
+}
+
+#[test]
+fn fragmented_four_gib_plus_four_rejects_a_shadow_before_publication() {
+    let mut source = large_iso_with(2052, |bytes| {
+        add(bytes, 19, b"Install.wim;1", 30, 4, 0);
+    });
+    let mut file = image();
+    let before = get(&mut file, 0, (ROOT + 512) as usize);
+    let start = (1u64 << 32) + 4;
+    source.seek(SeekFrom::Start(start)).unwrap();
+    let error = install_windows_media(
+        &mut source,
+        &file,
+        OFFSET,
+        CAPACITY,
+        WindowsOptions::new([9; 16]),
+        &mut (),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(source.stream_position().unwrap(), start);
+    assert_eq!(get(&mut file, 0, before.len()), before);
+    check_copies(&mut file, 65_524);
+}
+
+#[test]
 fn auto_threshold_and_fragmented_lookup_above_four_gib() {
     let config = WindowsOptions::new([9; 16]);
     let fitting = plan_windows_media(&mut large_iso(2047), config).unwrap();

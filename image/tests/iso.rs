@@ -27,6 +27,23 @@ fn plain_iso() {
     assert_eq!(detect_iso(&mut file(&fixture())).unwrap(), IsoLayout::Plain);
 }
 
+#[test]
+fn redundant_primary_descriptors_must_agree() {
+    let mut bytes = fixture();
+    bytes.copy_within(16 * SECTOR..18 * SECTOR, 17 * SECTOR);
+    let mut source = std::io::Cursor::new(bytes);
+    source.set_position(37);
+    assert_eq!(detect_iso(&mut source).unwrap(), IsoLayout::Plain);
+    assert_eq!(source.position(), 37);
+
+    source.get_mut()[17 * SECTOR + 40] ^= 1;
+    assert_eq!(
+        detect_iso(&mut source).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(source.position(), 37);
+}
+
 fn signature(bytes: &mut [u8]) {
     bytes[510..512].copy_from_slice(&[0x55, 0xaa]);
 }
@@ -168,7 +185,7 @@ fn protective_mbr_with_gpt_is_hybrid() {
 fn corrupt_gpt_is_invalid() {
     use std::io::ErrorKind::InvalidData;
     let valid = gpt_iso();
-    for offset in [512, 512 + 16, 2 * 512] {
+    for offset in [512, 512 + 16, 2 * 512, 95 * 512, 127 * 512 + 16] {
         let mut bytes = valid.clone();
         bytes[offset] ^= 1;
         assert_eq!(
@@ -184,6 +201,35 @@ fn corrupt_gpt_is_invalid() {
             detect_iso(&mut file(&bytes)).unwrap_err().kind(),
             InvalidData
         );
+    }
+}
+
+#[test]
+fn hybrid_requires_matching_backup_and_in_range_partitions_even_with_valid_crcs() {
+    for fault in 0..4 {
+        let mut bytes = gpt_iso();
+        let backup = 127 * 512;
+        match fault {
+            0 => bytes[backup + 56] ^= 1,
+            1 => bytes[backup + 72] = 2,
+            2 => bytes[458] -= 1,
+            _ => {
+                for (table, header) in [(2 * 512, 512), (95 * 512, backup)] {
+                    bytes[table + 40] = 95; // Partition consumes the backup array.
+                    let crc = crc32fast::hash(&bytes[table..table + 32 * 512]);
+                    bytes[header + 88..header + 92].copy_from_slice(&crc.to_le_bytes());
+                }
+            }
+        }
+        gpt_checksum(&mut bytes[512..1024]);
+        gpt_checksum(&mut bytes[backup..]);
+        let mut source = std::io::Cursor::new(bytes);
+        source.set_position(23);
+        assert_eq!(
+            detect_iso(&mut source).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(source.position(), 23);
     }
 }
 
