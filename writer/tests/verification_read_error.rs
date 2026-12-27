@@ -4,14 +4,21 @@ use std::sync::atomic::AtomicBool;
 
 use flintusk_core::Device;
 use flintusk_platform::RawDevice;
-use flintusk_writer::{Options, Phase, write_image};
+use flintusk_writer::{Options, Phase, Progress, write_image};
 
 const DENIED: &str = "verification read denied at offset 512";
+
+enum SecondRead {
+    Deny,
+    Corrupt,
+    Unchanged,
+}
 
 struct Target {
     file: File,
     device: Device,
     reads: usize,
+    second_read: SecondRead,
 }
 
 impl Read for Target {
@@ -28,9 +35,16 @@ impl Read for Target {
             2 => {
                 assert_eq!(self.file.stream_position()?, 512);
                 assert_eq!(buf.len(), 512);
-                Err(io::Error::new(io::ErrorKind::PermissionDenied, DENIED))
+                if matches!(self.second_read, SecondRead::Deny) {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, DENIED));
+                }
+                self.file.read_exact(buf)?;
+                if matches!(self.second_read, SecondRead::Corrupt) {
+                    buf[0] ^= 1;
+                }
+                Ok(512)
             }
-            _ => panic!("retried a denied verification read"),
+            _ => panic!("unexpected third verification read"),
         }
     }
 }
@@ -61,8 +75,7 @@ impl RawDevice for Target {
     }
 }
 
-#[test]
-fn verification_propagates_read_error_without_reporting_partial_progress() {
+fn verify(second_read: SecondRead, progress: impl FnMut(Progress)) -> io::Result<u64> {
     let mut target = Target {
         file: tempfile::tempfile().unwrap(),
         device: Device {
@@ -75,8 +88,9 @@ fn verification_propagates_read_error_without_reporting_partial_progress() {
             removable: true,
         },
         reads: 0,
+        second_read,
     };
-    let error = write_image(
+    let result = write_image(
         &[0x5a; 513][..],
         &mut target,
         Options {
@@ -84,11 +98,33 @@ fn verification_propagates_read_error_without_reporting_partial_progress() {
             ..Options::default()
         },
         &AtomicBool::new(false),
-        |progress| assert_ne!(progress.phase, Phase::Verifying),
-    )
+        progress,
+    );
+    assert_eq!(target.reads, 2);
+    result
+}
+
+#[test]
+fn verification_propagates_read_error_without_reporting_partial_progress() {
+    let error = verify(SecondRead::Deny, |progress| {
+        assert_ne!(progress.phase, Phase::Verifying);
+    })
     .unwrap_err();
 
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(error.to_string(), DENIED);
-    assert_eq!(target.reads, 2);
+}
+
+#[test]
+fn verification_detects_corruption_at_offset_512() {
+    let error = verify(SecondRead::Corrupt, |_| {}).unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "verification failed");
+}
+
+#[test]
+fn verification_accepts_unchanged_short_reads() {
+    let bytes = verify(SecondRead::Unchanged, |_| {}).unwrap();
+    assert_eq!(bytes, 513);
 }
