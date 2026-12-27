@@ -262,6 +262,57 @@ fn rejects_empty_and_incorrectly_sized_streams() {
 }
 
 #[test]
+fn source_error_at_declared_size_skips_sync_and_verification() {
+    struct Source {
+        remaining: usize,
+    }
+
+    impl Read for Source {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid image trailer",
+                ));
+            }
+            let count = buf.len().min(self.remaining);
+            buf[..count].fill(0xab);
+            self.remaining -= count;
+            Ok(count)
+        }
+    }
+
+    let size = 4 * 1024 * 1024;
+    let source = Source { remaining: size };
+    let size = size as u64;
+    let mut target = Target::new(size);
+    let options = Options {
+        expected_bytes: Some(size),
+        ..Options::default()
+    };
+    let mut written = 0;
+    let error = write_image(
+        source,
+        &mut target,
+        options,
+        &AtomicBool::new(false),
+        |progress| {
+            assert_eq!(progress.phase, Phase::Writing);
+            assert_eq!(progress.total, Some(size));
+            written = progress.bytes;
+        },
+    )
+    .unwrap_err();
+
+    assert_eq!(written, size);
+    assert_eq!(target.file.metadata().unwrap().len(), size);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "invalid image trailer");
+    assert!(!target.synced.get());
+    assert!(target.read_sizes.is_empty());
+}
+
+#[test]
 fn sync_failure_skips_verification_and_allows_retry() {
     let data = b"abc";
     let mut target = Target::new(data.len() as u64);
