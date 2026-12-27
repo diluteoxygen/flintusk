@@ -1,6 +1,10 @@
+#[path = "support/virtual_file.rs"]
+mod virtual_file;
+
 use flintusk_image::{IsoLayout, detect_iso};
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
+use virtual_file::VirtualFile;
 
 const SECTOR: usize = 2048;
 
@@ -1164,15 +1168,45 @@ fn windows_install_wim_rejects_ambiguous_paths() {
     }
 }
 
-fn sparse_install_fixture(files: &[Vec<u8>], blocks: u32) -> File {
+fn install_prefix(files: &[Vec<u8>], blocks: u32) -> Vec<u8> {
     let mut bytes = windows_fixture(&[record(b"SOURCES", 20, 2048, 2)], files);
     both32(&mut bytes[16 * SECTOR + 80..16 * SECTOR + 88], blocks);
-    let source = file(&bytes);
+    bytes
+}
+
+fn sparse_install_fixture(files: &[Vec<u8>], blocks: u32) -> File {
+    let source = file(&install_prefix(files, blocks));
     source.set_len(u64::from(blocks) * SECTOR as u64).unwrap();
     source
 }
 
-fn install_extents(source: &mut File) -> std::io::Result<Option<flintusk_image::IsoFileExtents>> {
+fn large_install_fixture(files: &[Vec<u8>], blocks: u32) -> VirtualFile {
+    VirtualFile::new(
+        install_prefix(files, blocks),
+        u64::from(blocks) * SECTOR as u64,
+    )
+}
+
+#[test]
+fn virtual_file_reads_across_holes_and_preserves_position_on_invalid_seek() {
+    use std::io::{ErrorKind, Read};
+
+    let mut source = VirtualFile::new(vec![1, 2], 6).with_segment(4, vec![3, 4]);
+    source.seek(SeekFrom::End(-5)).unwrap();
+    let mut buf = [9; 6];
+    assert_eq!(source.read(&mut buf).unwrap(), 5);
+    assert_eq!(buf, [2, 0, 0, 3, 4, 9]);
+    assert_eq!(source.read(&mut buf).unwrap(), 0);
+    assert_eq!(
+        source.seek(SeekFrom::Current(-7)).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(source.stream_position().unwrap(), 6);
+}
+
+fn install_extents(
+    source: &mut (impl std::io::Read + Seek),
+) -> std::io::Result<Option<flintusk_image::IsoFileExtents>> {
     source.seek(SeekFrom::Start(123)).unwrap();
     let result = flintusk_image::find_windows_install_wim_extents(source);
     assert_eq!(source.stream_position().unwrap(), 123);
@@ -1185,7 +1219,7 @@ fn windows_install_wim_multi_extent_order_and_length() {
     let first_size = u32::MAX - 2047;
     let first_block = 100;
     let last_size = 4097;
-    let mut source = sparse_install_fixture(
+    let mut source = large_install_fixture(
         &[
             record(name, first_block, first_size, 128),
             record(name, 24, last_size, 0),
@@ -1391,21 +1425,16 @@ fn install_wim_stream_seeks_beyond_four_gib() {
     use std::io::Read;
 
     let first_size = u32::MAX - 2047;
-    let mut source = sparse_install_fixture(
+    let mut source = large_install_fixture(
         &[
             record(b"INSTALL.WIM", 100, first_size, 128),
             record(b"INSTALL.WIM", 24, 4097, 0),
         ],
         100 + first_size / 2048,
-    );
-    source
-        .seek(SeekFrom::Start(100 * 2048 + u64::from(first_size) - 1))
-        .unwrap();
-    source.write_all(b"a").unwrap();
-    source.seek(SeekFrom::Start(24 * 2048)).unwrap();
-    source.write_all(b"b").unwrap();
-    source.seek(SeekFrom::Start(25 * 2048)).unwrap();
-    source.write_all(b"c").unwrap();
+    )
+    .with_segment(100 * 2048 + u64::from(first_size) - 1, vec![b'a'])
+    .with_segment(24 * 2048, vec![b'b'])
+    .with_segment(25 * 2048, vec![b'c']);
     let extents = install_extents(&mut source).unwrap().unwrap();
     let mut stream = extents.reader(&mut source).unwrap();
     assert_eq!(stream.seek(SeekFrom::End(0)).unwrap(), (1u64 << 32) + 2049);

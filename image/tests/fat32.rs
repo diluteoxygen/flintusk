@@ -1,5 +1,9 @@
+#[path = "support/virtual_file.rs"]
+mod virtual_file;
+
 use flintusk_image::fat32_layout;
 use std::io::ErrorKind;
+use virtual_file::VirtualFile;
 
 const SECTOR: u64 = 512;
 const MIN_CLUSTERS: u64 = 65_525;
@@ -2643,9 +2647,29 @@ fn rejects_invalid_multi_extent_install_wim_before_destination_changes() {
     use flintusk_image::{
         extract_windows_boot_wim_to_fat32, extract_windows_install_wim_to_fat32, format_fat32,
     };
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::{Read, Seek, SeekFrom, Write};
 
-    let capacity = MIN_SECTORS * SECTOR;
+    const CAPACITY: u64 = MIN_SECTORS * SECTOR;
+
+    fn check(
+        mut source: impl Read + Seek,
+        file: &mut std::fs::File,
+        original: &[u8],
+        kind: ErrorKind,
+    ) {
+        source.seek(SeekFrom::Start(123)).unwrap();
+        file.seek(SeekFrom::Start(77)).unwrap();
+        assert_eq!(
+            extract_windows_install_wim_to_fat32(&mut source, file, SECTOR, CAPACITY)
+                .unwrap_err()
+                .kind(),
+            kind
+        );
+        assert_eq!(source.stream_position().unwrap(), 123);
+        assert_eq!(file.stream_position().unwrap(), 77);
+        assert!(read_at(file, 0, original.len()) == original);
+    }
+
     let valid = multi_extent_install_wim_iso_fixture(&[0x42; 3073]);
     let start = 19 * 2048;
     let final_record = start + usize::from(valid[start]);
@@ -2664,41 +2688,20 @@ fn rejects_invalid_multi_extent_install_wim_before_destination_changes() {
     oversized[final_record + 10..final_record + 14].copy_from_slice(&2048u32.to_le_bytes());
     oversized[final_record + 14..final_record + 18].copy_from_slice(&2048u32.to_be_bytes());
     for with_boot in [false, true] {
-        let mut file = fixture(capacity + 2 * SECTOR);
-        format_fat32(&mut file, SECTOR, capacity).unwrap();
+        let mut file = fixture(CAPACITY + 2 * SECTOR);
+        format_fat32(&mut file, SECTOR, CAPACITY).unwrap();
         if with_boot {
             let mut boot = tempfile::tempfile().unwrap();
             boot.write_all(&boot_wim_iso_fixture(b"boot")).unwrap();
-            extract_windows_boot_wim_to_fat32(&mut boot, &file, SECTOR, capacity).unwrap();
+            extract_windows_boot_wim_to_fat32(&mut boot, &file, SECTOR, CAPACITY).unwrap();
         }
-        let original = read_at(&mut file, 0, (capacity + 2 * SECTOR) as usize);
-        for (iso, size, kind) in [
-            (
-                &overlapping,
-                overlapping.len() as u64,
-                ErrorKind::InvalidData,
-            ),
-            (&incomplete, incomplete.len() as u64, ErrorKind::InvalidData),
-            (
-                &oversized,
-                u64::from(sectors) * 2048,
-                ErrorKind::InvalidInput,
-            ),
-        ] {
+        let original = read_at(&mut file, 0, (CAPACITY + 2 * SECTOR) as usize);
+        for iso in [&overlapping, &incomplete] {
             let mut source = tempfile::tempfile().unwrap();
             source.write_all(iso).unwrap();
-            source.set_len(size).unwrap();
-            source.seek(SeekFrom::Start(123)).unwrap();
-            file.seek(SeekFrom::Start(77)).unwrap();
-            assert_eq!(
-                extract_windows_install_wim_to_fat32(&mut source, &file, SECTOR, capacity)
-                    .unwrap_err()
-                    .kind(),
-                kind
-            );
-            assert_eq!(source.stream_position().unwrap(), 123);
-            assert_eq!(file.stream_position().unwrap(), 77);
-            assert!(read_at(&mut file, 0, original.len()) == original);
+            check(source, &mut file, &original, ErrorKind::InvalidData);
         }
+        let source = VirtualFile::new(oversized.clone(), u64::from(sectors) * 2048);
+        check(source, &mut file, &original, ErrorKind::InvalidInput);
     }
 }

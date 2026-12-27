@@ -2,6 +2,12 @@ use crate::invalid;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 
+pub(crate) mod output;
+
+#[cfg(test)]
+#[path = "../tests/support/virtual_file.rs"]
+mod virtual_file;
+
 const HEADER_SIZE: usize = 208;
 const LOOKUP_RECORD_SIZE: usize = 50;
 const MAX_SPLIT_PLACEMENTS: u64 = 1_000_000;
@@ -61,7 +67,7 @@ pub fn read_wim_header<R: Read + Seek>(source: &mut R) -> io::Result<WimHeader> 
 pub fn validate_wim_lookup_table<R: Read + Seek>(source: &mut R) -> io::Result<()> {
     let position = source.stream_position()?;
     let result =
-        parse_header(source).and_then(|header| visit_lookup(source, &header, |_, _| Ok(())));
+        parse_header(source).and_then(|header| visit_lookup(source, &header, |_, _, _| Ok(())));
     source.seek(SeekFrom::Start(position))?;
     result
 }
@@ -446,7 +452,7 @@ struct PartPlacement {
 /// lookup record. The original integrity table is structurally validated but
 /// is not carried forward.
 /// Plans are limited to one million lookup records. A boot metadata resource
-/// must match a metadata lookup record.
+/// must match a referenced metadata lookup record.
 /// Layout is header, file resources, image metadata, local lookup table, then XML.
 /// Placements are in lookup table order: metadata in source lookup order first,
 /// followed by compressed files, then uncompressed files, each in ascending
@@ -485,7 +491,7 @@ fn plan_wim_split_with_budget<R: Read + Seek>(
     integrity: bool,
 ) -> io::Result<Vec<WimSplitPart>> {
     let position = source.stream_position()?;
-    let result = plan_split(source, part_size_limit, integrity);
+    let result = plan_split(source, part_size_limit, integrity, |_| {});
     source.seek(SeekFrom::Start(position))?;
     result
 }
@@ -494,6 +500,7 @@ fn plan_split<R: Read + Seek>(
     source: &mut R,
     limit: u64,
     integrity: bool,
+    mut record_references: impl FnMut(u32),
 ) -> io::Result<Vec<WimSplitPart>> {
     let header = parse_header(source)?;
     validate_integrity(source, &header)?;
@@ -527,14 +534,15 @@ fn plan_split<R: Read + Seek>(
         header.boot_index == 0 && boot.stored_size == 0 && boot.original_size == 0;
     let mut metadata = Vec::new();
     let mut files = Vec::new();
-    visit_lookup(source, &header, |lookup_index, resource| {
+    visit_lookup(source, &header, |lookup_index, resource, references| {
+        record_references(references);
         let placement = WimResourcePlacement {
             lookup_index,
             resource,
             destination_offset: 0,
         };
         if resource.flags & RESOURCE_METADATA != 0 {
-            if boot.stored_size != 0 && resource == boot {
+            if references != 0 && boot.stored_size != 0 && resource == boot {
                 boot_matched = true;
             }
             metadata.push(placement);
@@ -684,7 +692,7 @@ fn layout_part(
 fn visit_lookup<R: Read + Seek>(
     source: &mut R,
     header: &WimHeader,
-    mut visit: impl FnMut(u64, WimResource) -> io::Result<()>,
+    mut visit: impl FnMut(u64, WimResource, u32) -> io::Result<()>,
 ) -> io::Result<()> {
     let count = lookup_record_count(header)?;
     let table = header.lookup_table;
@@ -694,7 +702,12 @@ fn visit_lookup<R: Read + Seek>(
     let mut bytes = [0; LOOKUP_RECORD_SIZE];
     for index in 0..count {
         records.read_exact(&mut bytes)?;
-        visit(index, parse_lookup_resource(&bytes, header, size)?)?;
+        let references = u32::from_le_bytes(bytes[26..30].try_into().unwrap());
+        visit(
+            index,
+            parse_lookup_resource(&bytes, header, size)?,
+            references,
+        )?;
     }
     Ok(())
 }
@@ -3183,7 +3196,8 @@ mod tests {
         bytes[96..148].fill(0);
         let offset = u64::from(u32::MAX) + 1;
         resource(&mut bytes, 48, 2, 16, offset, 16);
-        let mut file = fixture(&bytes, offset + 16);
+        let mut file = virtual_file::VirtualFile::new(bytes.to_vec(), offset + 16);
+        file.seek(SeekFrom::Start(17)).unwrap();
         let parsed = read_wim_header(&mut file).unwrap();
         assert_eq!(parsed.lookup_table.offset, offset);
         assert_eq!(parsed.boot_metadata.stored_size, 0);
