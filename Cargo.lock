@@ -441,6 +441,8 @@ name = "flintusk-platform"
 version = "0.1.0"
 dependencies = [
  "flintusk-core",
+ "libc",
+ "linux-raw-sys",
  "zbus",
 ]
 

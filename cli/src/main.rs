@@ -10,7 +10,16 @@ use std::{
     process::ExitCode,
 };
 
+#[cfg(target_os = "linux")]
+mod flash;
 mod media;
+
+fn usage() -> String {
+    let text = media::usage();
+    #[cfg(target_os = "linux")]
+    let text = text + "flintusk flash <raw-image> <device-id> (destructive, interactive)\n";
+    text
+}
 
 #[cfg(target_os = "linux")]
 fn device_line(device: &Device) -> String {
@@ -32,7 +41,7 @@ fn main() -> ExitCode {
         [flag] if flag == "--version" => {
             writeln!(io::stdout(), "flintusk {}", env!("CARGO_PKG_VERSION"))
         }
-        [flag] if flag == "--help" => write!(io::stdout(), "{}", media::usage()),
+        [flag] if flag == "--help" => write!(io::stdout(), "{}", usage()),
         #[cfg(target_os = "linux")]
         [command] if command == "list" => match LinuxDevices.enumerate() {
             Ok(devices) => {
@@ -46,6 +55,8 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        #[cfg(target_os = "linux")]
+        [command, path, id] if command == "flash" => flash::run(Path::new(path), id),
         [command, path] if command == "size" => match RawImage::inspect(Path::new(path)) {
             Ok(image) => writeln!(io::stdout(), "{}", image.size_bytes),
             Err(error) => {
@@ -55,7 +66,7 @@ fn main() -> ExitCode {
         },
         _ => {
             let Some(command) = media::parse(&args) else {
-                let _ = write!(io::stderr(), "{}", media::usage());
+                let _ = write!(io::stderr(), "{}", usage());
                 return ExitCode::from(2);
             };
             command.run()

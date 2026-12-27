@@ -8,4 +8,6 @@ license.workspace = true
 flintusk-core.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+linux-raw-sys = { version = "0.12", features = ["ioctl"] }
 zbus = "5"

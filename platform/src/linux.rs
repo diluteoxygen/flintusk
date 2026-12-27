@@ -1,3 +1,5 @@
+mod open;
+pub use open::UsbTarget;
 mod sysfs;
 use flintusk_core::AccessError;
 #[cfg(test)]

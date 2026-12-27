@@ -2,13 +2,28 @@
 
 Bootable USB writer in development. On Linux, `list` shows drives and
 refusal reasons using UDisks2 and sysfs. The `size` command reports the size of
-a nonempty raw image in bytes. It cannot write to devices.
+a nonempty raw image in bytes.
 
     cargo run -- list
     cargo run -- size disk.img
 
 Run `make check` with rustfmt, Clippy and the `x86_64-pc-windows-gnu`
 Rust target installed. Windows is checked without linking.
+
+## Linux USB writing (alpha)
+
+`flintusk flash <raw-image> <device-id>` destroys data on the selected USB
+drive. Hardware validation is pending. Use `flintusk list` to find the ID.
+Check the displayed target, then type its exact decimal byte count and
+label at the terminal. A blank line cancels before authorization. UDisks2
+may request authentication. No automatic unmount is attempted.
+
+Use a stable regular file without links. Supply an uncompressed `.img`
+or `.raw` with a 55 AA boot signature, or a detected hybrid `.iso`, in
+whole 512-byte sectors. A signature alone cannot establish bootability.
+The command writes from offset zero, syncs and verifies the written range
+by reading it back. Bytes beyond that range remain unchanged. Interrupting
+the write can leave an unusable drive.
 
 ## Windows media
 
