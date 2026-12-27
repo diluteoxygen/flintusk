@@ -36,24 +36,26 @@ fn preserves_each_access_error_until_it_is_cleared() {
 
 #[test]
 fn each_unsafe_condition_is_sufficient_to_refuse_a_drive() {
-    for drive in [
-        Device {
-            system: true,
-            ..removable_drive()
-        },
-        Device {
-            mounted: true,
-            ..removable_drive()
-        },
-        Device {
-            removable: false,
-            ..removable_drive()
-        },
-        Device {
-            size_bytes: 0,
-            ..removable_drive()
-        },
-    ] {
-        assert!(drive.refusal().is_some(), "unexpectedly allowed {drive:?}");
-    }
+    let mut drive = removable_drive();
+
+    drive.system = true;
+    assert_eq!(drive.refusal(), Some(Refusal::System));
+    drive.system = false;
+    assert_eq!(drive.refusal(), None);
+
+    drive.mounted = true;
+    assert_eq!(drive.refusal(), Some(Refusal::Mounted));
+    drive.mounted = false;
+    assert_eq!(drive.refusal(), None);
+
+    drive.removable = false;
+    assert_eq!(drive.refusal(), Some(Refusal::Fixed));
+    drive.removable = true;
+    assert_eq!(drive.refusal(), None);
+
+    let size_bytes = drive.size_bytes;
+    drive.size_bytes = 0;
+    assert_eq!(drive.refusal(), Some(Refusal::ZeroCapacity));
+    drive.size_bytes = size_bytes;
+    assert_eq!(drive.refusal(), None);
 }
