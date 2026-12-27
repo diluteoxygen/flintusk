@@ -31,7 +31,9 @@ pub use iso::{
 };
 pub use partition::disk::{DiskFormat, DiskLayout, inspect_media_image};
 pub use partition::{GptLayout, build_gpt, build_mbr};
-pub use regular::{check_empty_media_file, check_new_media_path, open_media_source};
+pub use regular::{
+    check_empty_media_file, check_new_media_path, open_flash_source, open_media_source,
+};
 pub use transfer::{MediaObserver, MediaPhase, MediaProgress};
 pub use wim::output::{
     WimDirectory, WimFile, WimManifest, WimSink, plan_wim_output, write_wim_split,
@@ -103,7 +105,10 @@ impl Read for Zstd {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             let n = self.stream.read(buf)?;
-            self.decoded += n as u64;
+            self.decoded = self
+                .decoded
+                .checked_add(n as u64)
+                .ok_or_else(|| invalid("zstd frame length overflow"))?;
             if n > 0 || buf.is_empty() {
                 return Ok(n);
             }

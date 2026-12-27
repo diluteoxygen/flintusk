@@ -143,6 +143,57 @@ fn host_publication_follows_verification_and_honors_late_cancel_and_races() {
 }
 
 #[test]
+#[cfg(unix)]
+fn staging_substitution_neither_publishes_nor_removes_a_rival() {
+    struct Swap<'a> {
+        dir: &'a Path,
+        rival: Option<std::path::PathBuf>,
+        cancel: bool,
+    }
+    impl MediaObserver for Swap<'_> {
+        fn progress(&mut self, event: MediaProgress) {
+            assert_ne!(event.phase, MediaPhase::Published);
+            if event.phase == MediaPhase::Finalizing {
+                let path = fs::read_dir(self.dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|p| p.extension().is_some_and(|ext| ext == "partial"))
+                    .unwrap();
+                fs::rename(&path, self.dir.join("moved")).unwrap();
+                fs::write(&path, vec![0x7f; image().len()]).unwrap();
+                self.rival = Some(path);
+            }
+        }
+
+        fn cancelled(&self) -> bool {
+            self.cancel && self.rival.is_some()
+        }
+    }
+    for cancel in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.iso");
+        let output = dir.path().join("output.img");
+        fs::write(&input, image()).unwrap();
+        let mut swap = Swap {
+            dir: dir.path(),
+            rival: None,
+            cancel,
+        };
+        let error = MediaOperation::Hybrid(&input, &output)
+            .run(&mut swap)
+            .unwrap_err();
+        assert!(error.to_string().contains("uncertain"));
+        assert_ne!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(!output.try_exists().unwrap());
+        assert_eq!(
+            fs::read(swap.rival.unwrap()).unwrap(),
+            vec![0x7f; image().len()]
+        );
+        assert_eq!(fs::read(dir.path().join("moved")).unwrap(), image());
+    }
+}
+
+#[test]
 fn exclusive_publication_loses_race_after_last_path_check() {
     struct Rival<'a> {
         destination: &'a Path,

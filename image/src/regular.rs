@@ -123,6 +123,16 @@ fn check_parent(path: &Path) -> io::Result<()> {
 /// Open only a regular file below stable, caller-controlled directories.
 /// Does not decode containers. The caller must ensure the file stays stable.
 pub fn open_media_source(path: &Path) -> io::Result<File> {
+    open_regular(path, false)
+}
+
+/// Keep the returned handle alive until verification. On Unix also recheck
+/// change time and content: there is no equivalent mandatory sharing mode.
+pub fn open_flash_source(path: &Path) -> io::Result<File> {
+    open_regular(path, true)
+}
+
+fn open_regular(path: &Path, flash: bool) -> io::Result<File> {
     check_parent(path)?;
     let before = fs::symlink_metadata(path)?;
     if linked(&before) || !before.is_file() {
@@ -140,6 +150,9 @@ pub fn open_media_source(path: &Path) -> io::Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        if flash {
+            options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+        }
     }
     let file = options.open(path)?;
     let after = file.metadata()?;
@@ -149,7 +162,25 @@ pub fn open_media_source(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if before.dev() != after.dev() || before.ino() != after.ino() {
+        if before.dev() != after.dev()
+            || before.ino() != after.ino()
+            || (flash && after.nlink() != 1)
+        {
+            return Err(unsafe_path());
+        }
+    }
+    #[cfg(windows)]
+    if flash {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file owns this handle and the output lives through the call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.nNumberOfLinks != 1 {
             return Err(unsafe_path());
         }
     }

@@ -56,7 +56,19 @@ fn detects_streams_and_rejects_damage() {
     for &(bytes, offset) in cases {
         assert_eq!(unpack(bytes).unwrap(), b"flintusk");
         if !bytes.starts_with(b"PK") {
-            assert_eq!(unpack(&bytes.repeat(2)).unwrap(), b"flintuskflintusk");
+            let mut joined = bytes.repeat(2);
+            assert_eq!(unpack(&joined).unwrap(), b"flintuskflintusk");
+            assert!(
+                unpack(&joined[..joined.len() - 1]).is_err(),
+                "truncated second member {:?}",
+                &bytes[..4]
+            );
+            joined[bytes.len() + offset] ^= 1;
+            assert!(
+                unpack(&joined).is_err(),
+                "bad second member {:?}",
+                &bytes[..4]
+            );
         }
         assert!(
             unpack(&bytes[..bytes.len() - 1]).is_err(),

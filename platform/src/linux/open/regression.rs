@@ -5,6 +5,78 @@ const DISK: u64 = 2064;
 const CHILD: u64 = 2065;
 
 #[test]
+fn desktop_generation_survives_topology_validation_but_not_replacement() -> io::Result<()> {
+    use super::{BLOCK, DRIVE, LinuxDevices, ManagedObjects, ObjectPath, Value};
+    use crate::linux::Properties;
+    use std::fs;
+    use zbus::zvariant::{OwnedValue, Str};
+
+    let root = tempfile::tempdir()?;
+    let sys = root.path().join("sys");
+    let proc = root.path().join("proc");
+    let disk = sys.join("class/block/sdb");
+    fs::create_dir_all(disk.join("queue"))?;
+    fs::create_dir(disk.join("holders"))?;
+    for (path, value) in [
+        ("size", "8"),
+        ("dev", "8:16"),
+        ("diskseq", "42"),
+        ("removable", "1"),
+        ("queue/logical_block_size", "512"),
+        ("queue/physical_block_size", "4096"),
+    ] {
+        fs::write(disk.join(path), value)?;
+    }
+    fs::create_dir_all(proc.join("self"))?;
+    fs::write(
+        proc.join("self/mountinfo"),
+        "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n",
+    )?;
+    fs::write(proc.join("swaps"), "Filename Type Size Used Priority\n")?;
+    let fixture = || {
+        let mut objects = ManagedObjects::new();
+        let drive = ObjectPath::try_from("/drive").unwrap();
+        objects.entry(drive.clone().into()).or_default().insert(
+            DRIVE.try_into().unwrap(),
+            Properties::from([
+                ("Removable".into(), true.into()),
+                ("Model".into(), Str::from("Flash").into()),
+                ("ConnectionBus".into(), Str::from("usb").into()),
+            ]),
+        );
+        objects
+            .entry("/block".try_into().unwrap())
+            .or_default()
+            .insert(
+                BLOCK.try_into().unwrap(),
+                Properties::from([
+                    (
+                        "Device".into(),
+                        OwnedValue::try_from(Value::from(b"/dev/sdb\0".to_vec())).unwrap(),
+                    ),
+                    ("DeviceNumber".into(), DISK.into()),
+                    ("Drive".into(), drive.into()),
+                    ("HintSystem".into(), false.into()),
+                    ("ReadOnly".into(), false.into()),
+                    ("HintIgnore".into(), false.into()),
+                    ("Size".into(), 4096u64.into()),
+                    ("IdLabel".into(), Str::from("Rescue").into()),
+                ]),
+            );
+        Ok(objects)
+    };
+    let select = |id| LinuxDevices::select_with(id, &sys, &proc, fixture);
+    let id = "/dev/sdb@42";
+    let selected = select(id)?;
+    assert_eq!(selected.device().id, id);
+    selected.revalidate(&select(id)?)?;
+    fs::write(disk.join("diskseq"), "43")?;
+    assert_eq!(select(id).err().unwrap().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(select("/dev/sdb")?.device().id, "/dev/sdb");
+    Ok(())
+}
+
+#[test]
 fn idle_disk_with_existing_whole_or_partition_writer_is_busy() {
     for number in [DISK, CHILD] {
         let world = World::default();
@@ -42,6 +114,7 @@ mod guarded {
         protected: Vec<u64>,
         inaccessible: bool,
         disconnected: bool,
+        source_on_target: bool,
         opened: usize,
         closed: usize,
         claims: usize,
@@ -98,6 +171,14 @@ mod guarded {
                 43
             } else {
                 42
+            })
+        }
+
+        fn source_generation(&self, _: &File) -> io::Result<u64> {
+            Ok(if self.world.0.lock().unwrap().source_on_target {
+                42
+            } else {
+                7
             })
         }
 
@@ -410,6 +491,28 @@ mod guarded {
         assert!(disk.write(&[0; 4096]).is_err());
         drop(disk);
         world.assert_closed(1, 1, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_source_on_selected_disk_before_writing() -> io::Result<()> {
+        let world = World::default();
+        world.0.lock().unwrap().source_on_target = true;
+        let disk = world.acquire(|_| {})?;
+        let error = disk.check_source(&tempfile::tempfile()?).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        drop(disk);
+        world.assert_closed(1, 1, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn w3_guarded_writer() -> io::Result<()> {
+        let world = World::default();
+        let mut disk = world.acquire(|_| {})?;
+        crate::verify_fixture(&mut disk)?;
+        drop(disk);
+        world.assert_closed(1, 1, 1);
         Ok(())
     }
 

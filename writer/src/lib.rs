@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", windows))]
+pub mod flash;
 mod media;
 mod pipeline;
 pub mod workflow;

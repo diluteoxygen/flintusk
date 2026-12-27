@@ -1,8 +1,9 @@
 use crate::copy_hybrid_image;
 use flintusk_image::{
-    DiskFormat, DiskLayout, InstallMode, MediaObserver, MediaPhase, MediaProgress, WimDirectory,
-    WimManifest, WindowsOptions, WindowsPlan, check_new_media_path, create_windows_image,
-    inspect_media_image, open_media_source, plan_media_image, plan_windows_media, write_wim_split,
+    DiskFormat, DiskLayout, InstallMode, IsoLayout, MediaObserver, MediaPhase, MediaProgress,
+    WimDirectory, WimManifest, WindowsOptions, WindowsPlan, check_new_media_path,
+    create_windows_image, detect_iso, inspect_media_image, open_media_source, plan_media_image,
+    plan_windows_media, write_wim_split,
 };
 use std::fs::File;
 use std::io;
@@ -67,6 +68,25 @@ impl MediaOperation<'_> {
         }
         observer.check()?;
         let mut source = open_media_source(input)?;
+        // Reject a mode mismatch before creating even a private host file.
+        // The builders still check the source independently before writing.
+        match self {
+            Self::Image {
+                output: Some(_), ..
+            } if detect_iso(&mut source)? != IsoLayout::Plain => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "image requires a plain ISO; use hybrid for an isohybrid copy",
+                ));
+            }
+            Self::Hybrid(..) if detect_iso(&mut source)? != IsoLayout::Hybrid => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected an isohybrid image",
+                ));
+            }
+            _ => {}
+        }
         let result = match self {
             Self::Plan(_, options) => MediaOutcome::Windows {
                 plan: plan_windows_media(&mut source, options)?,
@@ -181,6 +201,29 @@ impl MediaObserver for Staging<'_> {
     }
 }
 
+// The caller must exclusively control the parent: these checks are not atomic
+// with a subsequent rename or unlink. Never trust the name across a callback.
+#[cfg(unix)]
+fn owned_staging(temp: tempfile::NamedTempFile) -> io::Result<tempfile::NamedTempFile> {
+    use std::os::unix::fs::MetadataExt;
+    let owned = temp.as_file().metadata().and_then(|handle| {
+        let named = std::fs::symlink_metadata(temp.path())?;
+        if named.is_file() && (named.dev(), named.ino()) == (handle.dev(), handle.ino()) {
+            Ok(())
+        } else {
+            Err(io::Error::other("image staging path was replaced"))
+        }
+    });
+    if let Err(error) = owned {
+        // On Unix keep disarms the path-based destructor without touching the name.
+        let _ = temp.keep();
+        return Err(io::Error::other(format!(
+            "{error}; staging ownership uncertain, automatic cleanup skipped"
+        )));
+    }
+    Ok(temp)
+}
+
 fn new_image<T>(
     path: &Path,
     observer: &mut dyn MediaObserver,
@@ -208,6 +251,8 @@ fn new_image<T>(
         stage.check()?;
         Ok((value, progress))
     });
+    #[cfg(unix)]
+    let temp = owned_staging(temp)?;
     let (error, temp) = match result {
         Ok((value, progress)) => match temp.persist_noclobber(path) {
             Ok(_) => {
@@ -221,10 +266,48 @@ fn new_image<T>(
         },
         Err(error) => (error, temp),
     };
+    #[cfg(unix)]
+    let temp = owned_staging(temp)?;
     if let Err(cleanup) = temp.close() {
         return Err(io::Error::other(format!(
-            "{error}; image cleanup failed: {cleanup}"
+            "{error}; image cleanup failed; output state uncertain: {cleanup}"
         )));
     }
     Err(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_mismatch_precedes_any_destination_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("source.iso");
+        let output = dir.path().join("missing").join("target.img");
+        let mut bytes = vec![0; 20 * 2048];
+        bytes[16 * 2048..16 * 2048 + 7].copy_from_slice(b"\x01CD001\x01");
+        bytes[17 * 2048..17 * 2048 + 7].copy_from_slice(b"\xffCD001\x01");
+        std::fs::write(&input, &bytes).unwrap();
+        let error = MediaOperation::Hybrid(&input, &output)
+            .run(&mut ())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        bytes[450] = 0x17;
+        bytes[458] = 80;
+        bytes[510..512].copy_from_slice(&[0x55, 0xaa]);
+        std::fs::write(&input, &bytes).unwrap();
+        let error = MediaOperation::Image {
+            input: &input,
+            output: Some(&output),
+            capacity: 66_581 * 512,
+            format: DiskFormat::Volume,
+            options: WindowsOptions::new([1; 16]),
+        }
+        .run(&mut ())
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }

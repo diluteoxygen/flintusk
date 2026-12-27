@@ -100,8 +100,37 @@ fn identify(objects: &ManagedObjects, name: &str, sequence: u64) -> io::Result<I
 }
 
 impl LinuxDevices {
+    /// Desktop rows survive refreshes; bind them to a generation without
+    /// changing the path-shaped IDs used by the existing CLI list command.
+    pub fn review_devices(&self) -> io::Result<Vec<Device>> {
+        let mut devices = crate::DeviceEnumerator::enumerate(self)?;
+        for device in &mut devices {
+            if device.refusal().is_none() {
+                let name = device.id.strip_prefix("/dev/").ok_or_else(changed)?;
+                let generation = sequence(&Path::new("/sys/class/block").join(name))?;
+                device.id.push_str(&format!("@{generation}"));
+            }
+        }
+        Ok(devices)
+    }
+
     pub fn select_usb(&self, id: &str) -> io::Result<UsbTarget> {
-        let name = id
+        Self::select_with(id, Path::new("/sys"), Path::new("/proc"), || {
+            snapshot().map_err(io::Error::other)
+        })
+    }
+
+    fn select_with(
+        id: &str,
+        sys: &Path,
+        proc: &Path,
+        snapshot: impl FnOnce() -> io::Result<ManagedObjects>,
+    ) -> io::Result<UsbTarget> {
+        let (base, generation) = match id.split_once('@') {
+            Some((base, value)) => (base, Some(value)),
+            None => (id, None),
+        };
+        let name = base
             .strip_prefix("/dev/")
             .filter(|s| {
                 !s.is_empty()
@@ -109,13 +138,16 @@ impl LinuxDevices {
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             })
             .ok_or_else(|| invalid("Device"))?;
-        let path = Path::new("/sys/class/block").join(name);
+        let path = sys.join("class/block").join(name);
         // Bracket enumeration so a reused kernel name cannot cross the prompt.
         let before = sequence(&path)?;
-        let objects = snapshot().map_err(io::Error::other)?;
+        if generation.is_some_and(|value| value != before.to_string()) {
+            return Err(changed());
+        }
+        let objects = snapshot()?;
         let mut selected = None;
-        let devices = collect(&objects, |node| {
-            let status = sysfs::inspect(Path::new("/sys"), Path::new("/proc"), node)?;
+        let mut devices = collect(&objects, |node| {
+            let status = sysfs::inspect(sys, proc, node)?;
             if node == name {
                 selected = Some(status.clone());
             }
@@ -123,7 +155,7 @@ impl LinuxDevices {
         })?;
         let index = devices
             .iter()
-            .position(|d| d.id == id)
+            .position(|d| d.id == base)
             .ok_or_else(changed)?;
         if let Some(reason) = devices[index].refusal() {
             return Err(io::Error::new(
@@ -142,6 +174,8 @@ impl LinuxDevices {
         if sequence(&path)? != before {
             return Err(changed());
         }
+        // Topology matches the kernel path. Only the selection carries a generation.
+        devices[index].id = id.to_owned();
         let device = &devices[index];
         Confirmation::new(&devices, id, &device.size_bytes.to_string(), &device.label)
             .map_err(denied)?;
@@ -320,6 +354,7 @@ struct Metadata {
 trait Descriptor: Read + Write + Seek + Send {
     fn describe(&self) -> io::Result<Metadata>;
     fn generation(&self) -> io::Result<u64>;
+    fn source_generation(&self, source: &File) -> io::Result<u64>;
     fn sync(&self) -> io::Result<()>;
 }
 
@@ -354,6 +389,34 @@ impl Descriptor for File {
 
     fn generation(&self) -> io::Result<u64> {
         block_value(self, BLKGETDISKSEQ)
+    }
+
+    fn source_generation(&self, source: &File) -> io::Result<u64> {
+        let dev = source.metadata()?.dev();
+        let path = fs::canonicalize(format!(
+            "/sys/dev/block/{}:{}",
+            libc::major(dev),
+            libc::minor(dev)
+        ))?;
+        let parent = if path.join("partition").try_exists()? {
+            path.parent().ok_or_else(changed)?
+        } else {
+            path.as_path()
+        };
+        // Do not guess the leaf device(s) of virtual or composite filesystems.
+        if !parent.starts_with("/sys/devices")
+            || parent.starts_with("/sys/devices/virtual")
+            || fs::read_dir(parent.join("slaves"))?
+                .next()
+                .transpose()?
+                .is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "source must be on a directly mapped disk",
+            ));
+        }
+        sequence(parent)
     }
 
     fn sync(&self) -> io::Result<()> {
@@ -408,6 +471,20 @@ impl<F: Descriptor, G> UsbDisk<F, G> {
 impl<F: Descriptor, G: Send> RawDevice for UsbDisk<F, G> {
     fn device(&self) -> &Device {
         &self.device
+    }
+    fn sector_sizes(&self) -> io::Result<(u32, u32)> {
+        self.check_media()?;
+        Ok(self.file.describe()?.sectors)
+    }
+    fn check_source(&self, source: &File) -> io::Result<()> {
+        self.check_media()?;
+        if self.file.source_generation(source)? == self.sequence {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "source is on the selected USB disk",
+            ));
+        }
+        self.check_media()
     }
     fn sync_all(&self) -> io::Result<()> {
         self.check_media()?;

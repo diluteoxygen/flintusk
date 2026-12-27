@@ -54,6 +54,8 @@ fn rejects_invalid_identity_even_when_copied_exactly() {
         ("usb-1", "  "),
         ("usb-1", "USB\tBackup"),
         ("usb-1", "USB\u{202e}Backup"),
+        ("usb-1", "USB\u{200b}Backup"),
+        ("usb-1", "U\u{405}B"),
     ] {
         let disk = Device {
             id: id.into(),
@@ -65,6 +67,19 @@ fn rejects_invalid_identity_even_when_copied_exactly() {
             ConfirmationError::InvalidIdentity
         );
     }
+}
+
+#[test]
+fn rejects_labels_that_cannot_fit_one_confirmation_line() {
+    let label = "A".repeat(4095);
+    let disk = Device {
+        label: label.clone(),
+        ..drive()
+    };
+    assert_eq!(
+        Confirmation::new(&[disk], "usb-1", "8589934592", &label).unwrap_err(),
+        ConfirmationError::InvalidIdentity
+    );
 }
 
 fn refused_at_either_check(devices: &[Device], expected: ConfirmationError) {

@@ -414,7 +414,9 @@ dependencies = [
  "flintusk-image",
  "flintusk-platform",
  "flintusk-writer",
+ "libc",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -440,9 +442,13 @@ dependencies = [
 name = "flintusk-platform"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "flintusk-core",
+ "flintusk-image",
  "libc",
  "linux-raw-sys",
+ "tempfile",
+ "windows-sys 0.61.2",
  "zbus",
 ]
 

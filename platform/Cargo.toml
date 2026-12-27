@@ -11,3 +11,21 @@ flintusk-core.workspace = true
 libc = "0.2"
 linux-raw-sys = { version = "0.12", features = ["ioctl"] }
 zbus = "5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+] }
+
+[dev-dependencies]
+flintusk-image.workspace = true
+tempfile = "3"
+blake3 = { version = "1", features = ["rayon"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+blake3 = { version = "1", features = ["pure"] }

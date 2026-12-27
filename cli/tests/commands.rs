@@ -85,9 +85,18 @@ fn size() {
     assert!(!directory.try_exists().unwrap());
 }
 
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn flash_rejects_nonterminal_before_source_or_device_access() {
+    let output = run(["flash", "missing.img", "fixture"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires a terminal"));
+}
+
 #[test]
 fn invalid_arguments() {
-    let list = if cfg!(target_os = "linux") {
+    let list = if cfg!(any(target_os = "linux", windows)) {
         "list | "
     } else {
         ""
@@ -103,6 +112,7 @@ fn invalid_arguments() {
     for command in ["plan", "image", "split", "inspect", "hybrid"] {
         assert!(usage.contains(&format!("flintusk {command} ")));
     }
+
     for args in [
         &[][..],
         &[""][..],
