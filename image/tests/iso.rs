@@ -64,6 +64,31 @@ fn hybrid_iso() {
 }
 
 #[test]
+fn detection_requires_matching_volume_space_sizes() {
+    for layout in [IsoLayout::Hybrid, IsoLayout::Plain] {
+        let mut bytes = fixture();
+        if layout == IsoLayout::Hybrid {
+            partition(&mut bytes, 0, 80);
+        }
+        let field = &mut bytes[16 * SECTOR + 80..16 * SECTOR + 88];
+        both32(field, 20);
+        let mut source = file(&bytes);
+        source.seek(SeekFrom::Start(37)).unwrap();
+        assert_eq!(detect_iso(&mut source).unwrap(), layout);
+        assert_eq!(source.stream_position().unwrap(), 37);
+
+        source
+            .seek(SeekFrom::Start(16 * SECTOR as u64 + 84))
+            .unwrap();
+        source.write_all(&19u32.to_be_bytes()).unwrap();
+        source.seek(SeekFrom::Start(37)).unwrap();
+        let result = detect_iso(&mut source);
+        assert_eq!(source.stream_position().unwrap(), 37);
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+}
+
+#[test]
 fn signature_only_mbr_is_plain() {
     let mut bytes = fixture();
     signature(&mut bytes);

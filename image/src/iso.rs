@@ -45,7 +45,8 @@ fn detect_layout<R: Read + Seek>(source: &mut R) -> io::Result<IsoLayout> {
         return Ok(IsoLayout::NotIso);
     }
 
-    primary_descriptor(source, size)?;
+    let primary = primary_descriptor(source, size)?;
+    both32(&primary[80..88])?;
     source.seek(SeekFrom::Start(0))?;
     let mut mbr = [0; 512];
     source.read_exact(&mut mbr)?;
