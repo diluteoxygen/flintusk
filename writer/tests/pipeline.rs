@@ -15,7 +15,9 @@ struct Target {
     info: Device,
     alignment: usize,
     read_limit: usize,
+    read_requests: Vec<(u64, usize)>,
     read_sizes: Vec<usize>,
+    deny_read_at: Option<u64>,
     write_limit: usize,
     interrupt_write: bool,
     disconnect_at: Option<u64>,
@@ -44,7 +46,9 @@ impl Target {
             },
             alignment: 1,
             read_limit: usize::MAX,
+            read_requests: Vec::new(),
             read_sizes: Vec::new(),
+            deny_read_at: None,
             write_limit: usize::MAX,
             interrupt_write: false,
             disconnect_at: None,
@@ -58,12 +62,13 @@ impl Target {
         }
     }
 
-    fn check_buffer(&mut self, buf: &[u8]) {
+    fn check_buffer(&mut self, buf: &[u8]) -> u64 {
         assert!(buf.as_ptr().addr().is_multiple_of(self.alignment));
         assert!(buf.len().is_multiple_of(self.alignment));
         let offset = self.file.stream_position().unwrap();
         assert!(offset.is_multiple_of(self.alignment as u64));
         assert!(offset + buf.len() as u64 <= self.info.size_bytes);
+        offset
     }
 
     fn copy(&mut self, data: &[u8], options: Options) -> io::Result<u64> {
@@ -75,7 +80,14 @@ impl Read for Target {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.io_calls.set(self.io_calls.get() + 1);
         assert!(self.synced.get());
-        self.check_buffer(buf);
+        let offset = self.check_buffer(buf);
+        self.read_requests.push((offset, buf.len()));
+        if self.deny_read_at == Some(offset) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("verification read denied at offset {offset}"),
+            ));
+        }
         let limit = buf.len().min(self.read_limit);
         let count = self.file.read(&mut buf[..limit])?;
         self.read_sizes.push(count);
@@ -763,6 +775,31 @@ fn assert_premature_eof(remaining_bytes: u64, reads_before_eof: &[usize]) {
     assert_eq!(reads, reads_before_eof);
     assert!(!eof.is_empty());
     assert!(eof.iter().all(|&size| size == 0));
+}
+
+#[test]
+fn verification_propagates_read_error_without_reporting_partial_progress() {
+    let mut target = Target::new(1024);
+    target.alignment = 512;
+    target.read_limit = 512;
+    target.deny_read_at = Some(512);
+    let options = Options {
+        alignment: target.alignment,
+        ..Options::default()
+    };
+    let error = write_image(
+        &[0x5a; 513][..],
+        &mut target,
+        options,
+        &AtomicBool::new(false),
+        |progress| assert_ne!(progress.phase, Phase::Verifying),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(error.to_string(), "verification read denied at offset 512");
+    assert_eq!(target.read_requests, [(0, 1024), (512, 512)]);
+    assert_eq!(target.read_sizes, [512]);
 }
 
 #[test]
