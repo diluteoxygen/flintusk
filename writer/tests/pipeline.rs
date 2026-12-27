@@ -18,6 +18,7 @@ struct Target {
     write_limit: usize,
     synced: Cell<bool>,
     fail_sync: bool,
+    fail_rewind: bool,
     truncate_after_sync: Option<u64>,
     corrupt_read_at: Option<usize>,
 }
@@ -42,6 +43,7 @@ impl Target {
             write_limit: usize::MAX,
             synced: Cell::new(false),
             fail_sync: false,
+            fail_rewind: false,
             truncate_after_sync: None,
             corrupt_read_at: None,
         }
@@ -92,6 +94,9 @@ impl Write for Target {
 impl Seek for Target {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.io_calls.set(self.io_calls.get() + 1);
+        if self.fail_rewind && self.synced.get() && pos == SeekFrom::Start(0) {
+            return Err(io::Error::other("rewind failed"));
+        }
         self.file.seek(pos)
     }
 }
@@ -259,29 +264,46 @@ fn rejects_empty_and_incorrectly_sized_streams() {
 #[test]
 fn sync_failure_skips_verification_and_allows_retry() {
     let data = b"abc";
-    let size = data.len() as u64;
-    let mut target = Target::new(size);
-    let cancel = AtomicBool::new(false);
+    let mut target = Target::new(data.len() as u64);
     target.fail_sync = true;
+    assert_verification_skipped(&mut target, data, "sync failed");
+    target.fail_sync = false;
+    assert_verified_retry(&mut target, data);
+}
+
+#[test]
+fn rewind_failure_after_sync_skips_verification_and_allows_retry() {
+    let data = b"abc";
+    let mut target = Target::new(data.len() as u64);
+    target.fail_rewind = true;
+    assert_verification_skipped(&mut target, data, "rewind failed");
+    assert!(target.synced.get());
+    target.fail_rewind = false;
+    assert_verified_retry(&mut target, data);
+}
+
+fn assert_verification_skipped(target: &mut Target, data: &[u8], message: &str) {
     let error = write_image(
-        data.as_slice(),
-        &mut target,
+        data,
+        target,
         Options::default(),
-        &cancel,
+        &AtomicBool::new(false),
         |progress| assert_ne!(progress.phase, Phase::Verifying),
     )
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Other);
-    assert_eq!(error.to_string(), "sync failed");
+    assert_eq!(error.to_string(), message);
     assert!(target.read_sizes.is_empty());
+}
 
-    target.fail_sync = false;
+fn assert_verified_retry(target: &mut Target, data: &[u8]) {
+    let size = data.len() as u64;
     let mut verified = 0;
     let written = write_image(
-        data.as_slice(),
-        &mut target,
+        data,
+        target,
         Options::default(),
-        &cancel,
+        &AtomicBool::new(false),
         |progress| {
             if progress.phase == Phase::Verifying {
                 verified = progress.bytes;
