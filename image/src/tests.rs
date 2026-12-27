@@ -13,12 +13,58 @@ fn unpack(bytes: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 fn archive(names: &[&str]) -> Vec<u8> {
+    archive_with(names, SimpleFileOptions::default())
+}
+
+fn archive_with(names: &[&str], options: SimpleFileOptions) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     for name in names {
-        zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+        zip.start_file(*name, options).unwrap();
         zip.write_all(b"flintusk").unwrap();
     }
     zip.finish().unwrap().into_inner()
+}
+
+#[test]
+fn rejects_extra_byte_inside_deflated_zip_entry() {
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut bytes = archive_with(&["disk.iso"], options);
+    let end = bytes.len() - 22;
+    let directory = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap());
+    let size = u32::from_le_bytes(bytes[18..22].try_into().unwrap());
+    // Extend the compressed range in both headers and move the central directory.
+    bytes[18..22].copy_from_slice(&(size + 1).to_le_bytes());
+    let field = directory as usize + 20;
+    bytes[field..field + 4].copy_from_slice(&(size + 1).to_le_bytes());
+    bytes[end + 16..end + 20].copy_from_slice(&(directory + 1).to_le_bytes());
+    bytes.insert(directory as usize, 0);
+    assert_eq!(
+        unpack(&bytes).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn reads_stored_and_deflated_zip_entries_one_byte_at_a_time() {
+    for method in [
+        zip::CompressionMethod::Stored,
+        zip::CompressionMethod::Deflated,
+    ] {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let bytes = archive_with(
+            &["disk.iso"],
+            SimpleFileOptions::default().compression_method(method),
+        );
+        file.write_all(&bytes).unwrap();
+        let mut reader = open(file.path()).unwrap();
+        let mut byte = [0];
+        for expected in b"flintusk" {
+            assert_eq!(reader.read(&mut []).unwrap(), 0);
+            reader.read_exact(&mut byte).unwrap();
+            assert_eq!(byte[0], *expected);
+        }
+        assert_eq!(reader.read(&mut byte).unwrap(), 0);
+    }
 }
 
 #[test]

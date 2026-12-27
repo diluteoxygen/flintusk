@@ -132,8 +132,16 @@ impl Read for Zstd {
     }
 }
 
+type ZipEntry = io::Take<BufReader<File>>;
+
+enum ZipData {
+    Stored(ZipEntry),
+    Deflated(flate2::read::DeflateDecoder<ZipEntry>),
+}
+
 struct ZipImage {
-    data: Box<dyn Read + Send>,
+    data: ZipData,
+    compressed_size: u64,
     remaining: u64,
     expected: u32,
     crc: crc32fast::Hasher,
@@ -161,10 +169,13 @@ fn zip_image(source: BufReader<File>) -> io::Result<ZipImage> {
     let data = source.take(size);
     Ok(ZipImage {
         data: match method {
-            zip::CompressionMethod::Stored => Box::new(data),
-            zip::CompressionMethod::Deflated => Box::new(flate2::read::DeflateDecoder::new(data)),
+            zip::CompressionMethod::Stored => ZipData::Stored(data),
+            zip::CompressionMethod::Deflated => {
+                ZipData::Deflated(flate2::read::DeflateDecoder::new(data))
+            }
             _ => return Err(invalid("unsupported zip compression method")),
         },
+        compressed_size: size,
         remaining,
         expected,
         crc: crc32fast::Hasher::new(),
@@ -173,16 +184,24 @@ fn zip_image(source: BufReader<File>) -> io::Result<ZipImage> {
 
 impl Read for ZipImage {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.data.read(buf)?;
+        let n = match &mut self.data {
+            ZipData::Stored(data) => data.read(buf)?,
+            ZipData::Deflated(decoder) => decoder.read(buf)?,
+        };
         self.remaining = self
             .remaining
             .checked_sub(n as u64)
             .ok_or_else(|| invalid("zip entry exceeds declared length"))?;
         self.crc.update(&buf[..n]);
-        if n == 0
-            && !buf.is_empty()
-            && (self.remaining != 0 || self.crc.clone().finalize() != self.expected)
+        if n > 0 || buf.is_empty() {
+            return Ok(n);
+        }
+        if let ZipData::Deflated(decoder) = &self.data
+            && decoder.total_in() != self.compressed_size
         {
+            return Err(invalid("zip entry compressed length mismatch"));
+        }
+        if self.remaining != 0 || self.crc.clone().finalize() != self.expected {
             return Err(invalid("zip entry length or checksum mismatch"));
         }
         Ok(n)
