@@ -1,10 +1,13 @@
+mod media;
 mod pipeline;
-pub use pipeline::{Options, Phase, Progress, write_image};
+pub mod workflow;
+pub use media::{MediaOperation, MediaOutcome};
+pub use pipeline::{Options, Phase, Progress, copy_hybrid_image, write_image};
 
 use flintusk_core::{Device, Refusal};
 use flintusk_image::RawImage;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetError {
     Refused(Refusal),
     ImageTooLarge,

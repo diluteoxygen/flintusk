@@ -1,8 +1,10 @@
-use std::io::{self, Error, ErrorKind, Read};
+use std::fs::File;
+use std::io::{self, Error, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use flintusk_image::{IsoLayout, MediaPhase, MediaProgress, check_empty_media_file, detect_iso};
 use flintusk_platform::RawDevice;
 
 const CHUNK: usize = 4 << 20;
@@ -31,6 +33,15 @@ impl Default for Options {
 pub enum Phase {
     Writing,
     Verifying,
+}
+
+impl From<Phase> for MediaPhase {
+    fn from(phase: Phase) -> Self {
+        match phase {
+            Phase::Writing => Self::Writing,
+            Phase::Verifying => Self::Verifying,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -146,17 +157,16 @@ fn pump(
             let _ = recycle.send(buffer);
             count += n as u64;
             let bytes = count.min(total.unwrap_or(count));
-            let eta = total.and_then(|len| {
-                Duration::try_from_secs_f64(
-                    start.elapsed().as_secs_f64() * (len - bytes) as f64 / bytes as f64,
-                )
-                .ok()
-            });
+            let event = MediaProgress {
+                phase: phase.into(),
+                bytes,
+                total,
+            };
             progress(Progress {
                 phase,
                 bytes,
                 total,
-                eta,
+                eta: event.eta(start.elapsed()),
             });
             check_cancel(cancel)?;
         }
@@ -185,11 +195,77 @@ pub fn write_image(
     target: &mut dyn RawDevice,
     options: Options,
     cancel: &AtomicBool,
-    mut progress: impl FnMut(Progress),
+    progress: impl FnMut(Progress),
 ) -> io::Result<u64> {
     if let Some(reason) = target.device().refusal() {
         return Err(Error::new(ErrorKind::PermissionDenied, reason.to_string()));
     }
+    let capacity = target.device().size_bytes;
+    write_and_verify(
+        source,
+        target,
+        capacity,
+        |t| t.sync_all(),
+        options,
+        cancel,
+        progress,
+    )
+}
+
+/// Copy only a detected isohybrid into an empty, exclusively owned regular
+/// staging file, sync and verify it. The source must stay stable and distinct.
+/// Restores the source cursor. Discard the staging file on every error.
+pub fn copy_hybrid_image<R: Read + Seek + Send>(
+    source: &mut R,
+    target: &mut File,
+    cancel: &AtomicBool,
+    progress: impl FnMut(Progress),
+) -> io::Result<u64> {
+    check_cancel(cancel)?;
+    check_empty_media_file(target)?;
+    let position = source.stream_position()?;
+    let result = (|| {
+        if detect_iso(source)? != IsoLayout::Hybrid {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "expected an isohybrid image",
+            ));
+        }
+        let length = source.seek(SeekFrom::End(0))?;
+        source.rewind()?;
+        let options = Options {
+            expected_bytes: Some(length),
+            ..Options::default()
+        };
+        write_and_verify(
+            &mut *source,
+            target,
+            length,
+            File::sync_all,
+            options,
+            cancel,
+            progress,
+        )
+    })();
+    if let Err(error) = source.seek(SeekFrom::Start(position)) {
+        let previous = result.err().map(|e| format!("{e}; ")).unwrap_or_default();
+        return Err(Error::new(
+            error.kind(),
+            format!("{previous}failed to restore isohybrid input: {error}"),
+        ));
+    }
+    result
+}
+
+fn write_and_verify<T: Read + Write + Seek + Send + ?Sized>(
+    source: impl Read + Send,
+    target: &mut T,
+    capacity: u64,
+    sync: impl FnOnce(&T) -> io::Result<()>,
+    options: Options,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(Progress),
+) -> io::Result<u64> {
     let alignment = options.alignment;
     if !alignment.is_power_of_two() || alignment > CHUNK || !(1..=16).contains(&options.queue_depth)
     {
@@ -198,7 +274,6 @@ pub fn write_image(
             "invalid alignment or queue depth",
         ));
     }
-    let capacity = target.device().size_bytes;
     let limit = capacity - capacity % alignment as u64;
     if options.expected_bytes.is_some_and(|n| n == 0 || n > limit) {
         return Err(Error::new(
@@ -235,7 +310,7 @@ pub fn write_image(
             Ok(())
         },
     )?;
-    target.sync_all()?;
+    sync(target)?;
     check_cancel(cancel)?;
     target.rewind()?;
     let padded = len.next_multiple_of(alignment as u64);
