@@ -635,22 +635,21 @@ fn same_length_staged_part_corruption_prevents_publication() {
     }
 }
 
-#[test]
-fn moving_a_checked_sibling_during_first_part_validation_blocks_publication() {
-    struct MoveLate {
+fn mutate_checked_sibling(mutate: impl Fn(&std::path::Path)) -> io::Error {
+    struct MutateLate<F> {
         sibling: std::path::PathBuf,
-        moved: std::path::PathBuf,
+        mutate: F,
         polls: std::cell::Cell<usize>,
     }
 
-    impl MediaObserver for MoveLate {
+    impl<F: Fn(&std::path::Path)> MediaObserver for MutateLate<F> {
         fn cancelled(&self) -> bool {
             if self.sibling.try_exists().unwrap() {
                 // The first part has a loop poll, a sibling lookup poll, then
                 // its own lookup poll after the sibling passed validation.
                 self.polls.set(self.polls.get() + 1);
                 if self.polls.get() == 3 {
-                    fs::rename(&self.sibling, &self.moved).unwrap();
+                    (self.mutate)(&self.sibling);
                 }
             }
             false
@@ -663,17 +662,36 @@ fn moving_a_checked_sibling_during_first_part_validation_blocks_publication() {
 
     let temp = tempfile::tempdir().unwrap();
     let output = temp.path().join("parts");
-    let mut observer = MoveLate {
+    let mut observer = MutateLate {
         sibling: output.join("install2.swm"),
-        moved: temp.path().join("outside.swm"),
+        mutate,
         polls: std::cell::Cell::new(0),
     };
     let mut sink = WimDirectory::new(&output);
     let mut source = Cursor::new(wim(&[(2, 10), (0, 20)]));
     let error = write_wim_split(&mut source, 286, GUID, &mut sink, &mut observer).unwrap_err();
-    assert!(error.to_string().contains("uncertain"));
+    assert!(observer.polls.get() >= 3);
     assert!(!output.try_exists().unwrap());
-    assert_eq!(fs::metadata(&observer.moved).unwrap().len(), 286);
+    error
+}
+
+#[test]
+fn moving_a_checked_sibling_during_first_part_validation_blocks_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let moved = temp.path().join("outside.swm");
+    let error = mutate_checked_sibling(|sibling| fs::rename(sibling, &moved).unwrap());
+    assert!(error.to_string().contains("uncertain"));
+    assert_eq!(fs::metadata(&moved).unwrap().len(), 286);
+}
+
+#[test]
+fn overwriting_a_checked_sibling_during_first_part_validation_blocks_publication() {
+    let error = mutate_checked_sibling(|sibling| {
+        let mut file = fs::OpenOptions::new().write(true).open(sibling).unwrap();
+        file.write_all(b"BROKEN!!").unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 286);
+    });
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
 }
 
 #[test]

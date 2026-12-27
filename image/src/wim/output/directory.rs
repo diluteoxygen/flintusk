@@ -234,10 +234,10 @@ impl WimSink for WimDirectory {
             let part = &self.pending[index];
             part.check_ready(&part.staging, observer)?;
             if index == 0 {
-                // Lookup checks invoke the observer. Recheck all published names
-                // without further callbacks before exposing the first part.
+                // First-part lookup callbacks can change a sibling in place.
+                // Recheck contents and ownership without further callbacks.
                 for sibling in &self.pending[1..] {
-                    sibling.check_owner(&sibling.final_path)?;
+                    sibling.check_ready(&sibling.final_path, &())?;
                 }
             }
             let part = &mut self.pending[index];
