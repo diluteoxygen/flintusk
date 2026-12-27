@@ -141,6 +141,16 @@ mod tests {
             let status = read()?;
             assert!(status.mounted && status.system);
         }
+        fs::write(&mounts, "2 1 0:42 / /efi rw - btrfs /dev/sdb1 rw\n")?;
+        let status = read()?;
+        assert!(status.mounted && status.system);
+        fs::write(&mounts, "2 1 0:42 / /media/data rw - btrfs /dev/sdb1 rw\n")?;
+        let status = read()?;
+        assert!(status.mounted && !status.system);
+        fs::write(&mounts, "2 1 0:42 / /efi rw - btrfs /dev/sdc1 rw\n")?;
+        let status = read()?;
+        assert!(!status.mounted && !status.system);
+
         fs::write(
             &swaps,
             "Filename Type Size Used Priority\n/dev/sdb1 partition 8 0 -2\n",
