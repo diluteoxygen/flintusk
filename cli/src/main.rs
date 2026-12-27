@@ -70,7 +70,15 @@ fn main() -> ExitCode {
         [command, path] if command == "size" => match RawImage::inspect(Path::new(path)) {
             Ok(image) => writeln!(io::stdout(), "{}", image.size_bytes),
             Err(error) => {
-                let _ = writeln!(io::stderr(), "{}: {error}", Path::new(path).display());
+                let mut name = String::new();
+                for ch in path.to_string_lossy().chars() {
+                    if ch.is_control() {
+                        name.extend(ch.escape_debug());
+                    } else {
+                        name.push(ch);
+                    }
+                }
+                let _ = writeln!(io::stderr(), "{name}: {error}");
                 return ExitCode::FAILURE;
             }
         },
