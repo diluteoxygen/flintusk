@@ -10,6 +10,9 @@ use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 
+pub(crate) mod batch;
+pub(crate) mod names;
+
 const SECTOR_SIZE: u64 = 512;
 const RESERVED_SECTORS: u16 = 32;
 const FAT_COUNT: u8 = 2;
@@ -410,6 +413,16 @@ fn validate_file_chain(
     if buffer[..4] != 0x0fff_ffffu32.to_le_bytes() {
         return Err(invalid());
     }
+    validate_file_links(file, fat, first, count, buffer)
+}
+
+fn validate_file_links(
+    file: &File,
+    fat: u64,
+    first: u32,
+    count: u32,
+    buffer: &mut [u8],
+) -> io::Result<()> {
     let end = first + count;
     let mut cluster = first;
     while cluster < end {
@@ -420,7 +433,10 @@ fn validate_file_chain(
             cluster += 1;
             let expected = if cluster == end { 0x0fff_ffff } else { cluster };
             if entry != expected.to_le_bytes() {
-                return Err(invalid());
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "inconsistent FAT32 file allocation",
+                ));
             }
         }
     }
@@ -510,6 +526,134 @@ fn validate_directory_tree(
     allocated_end: u32,
     parent: u32,
 ) -> io::Result<HashSet<u32>> {
+    validate_tree(file, offset, layout, allocated_end, parent, None)
+        .map(|(referenced, _)| referenced)
+}
+
+fn fat_link(file: &File, fat: u64, cluster: u32) -> io::Result<u32> {
+    let mut word = [0; 4];
+    read_exact_at(file, &mut word, fat + u64::from(cluster) * 4)?;
+    Ok(u32::from_le_bytes(word))
+}
+
+fn read_directory_chain(
+    file: &File,
+    root: u64,
+    fat: u64,
+    cluster_bytes: u64,
+    first: u32,
+    allocated_end: u32,
+) -> io::Result<(Vec<u32>, Vec<u8>)> {
+    let mut clusters = Vec::new();
+    let mut bytes = Vec::new();
+    let mut current = first;
+    loop {
+        if !(2..allocated_end).contains(&current)
+            || bytes.len() + cluster_bytes as usize > 65_536 * 32
+        {
+            return Err(crate::invalid("invalid or excessive FAT32 directory chain"));
+        }
+        clusters.push(current);
+        let start = bytes.len();
+        bytes.resize(start + cluster_bytes as usize, 0);
+        read_exact_at(
+            file,
+            &mut bytes[start..],
+            root + u64::from(current - 2) * cluster_bytes,
+        )?;
+        let next = fat_link(file, fat, current)?;
+        if next == 0x0fff_ffff {
+            return Ok((clusters, bytes));
+        }
+        if next <= current {
+            return Err(crate::invalid("non-forward FAT32 directory link"));
+        }
+        current = next;
+    }
+}
+
+/// Check both allocation maps. The directory walk must additionally account
+/// for each non-sequential link returned here before allowing mutation.
+pub(crate) fn validate_allocation_maps(
+    fat_start: u64,
+    layout: Fat32Layout,
+    allocated_end: u32,
+    growth: bool,
+    mut read: impl FnMut(&mut [u8], u64) -> io::Result<()>,
+) -> io::Result<(HashSet<u32>, HashSet<u32>)> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid FAT32 allocation map");
+    let fat_bytes = u64::from(layout.sectors_per_fat) * SECTOR_SIZE;
+    // In extended mode only reachable directories may jump forward to an
+    // appended run. A jump target cannot also have a sequential predecessor.
+    let mut jumps = HashSet::new();
+    let mut targets = HashSet::new();
+    let fats = [fat_start, fat_start + fat_bytes];
+    let mut buffer = [0; 32 * 1024];
+    let mut mirror = [0; 32 * 1024];
+    for fat in fats {
+        read(&mut buffer[..12], fat)?;
+        let reserved = if growth { 8 } else { 12 };
+        if buffer[..reserved] != INITIAL_FAT_ENTRIES[..reserved] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected FAT32 root chain",
+            ));
+        }
+    }
+    let mut cluster = if growth { 2 } else { 3 };
+    while cluster < allocated_end {
+        let entries = (allocated_end - cluster).min((buffer.len() / 4) as u32);
+        let bytes = &mut buffer[..entries as usize * 4];
+        let other = &mut mirror[..bytes.len()];
+        read(bytes, fats[0] + u64::from(cluster) * 4)?;
+        read(other, fats[1] + u64::from(cluster) * 4)?;
+        if bytes != other {
+            return Err(invalid());
+        }
+        for entry in bytes.chunks_exact(4) {
+            let link = u32::from_le_bytes(entry.try_into().unwrap());
+            if link != 0x0fff_ffff {
+                if link <= cluster || link >= allocated_end || targets.contains(&link) {
+                    return Err(invalid());
+                }
+                if link != cluster + 1 {
+                    if !growth || jumps.len() >= 131_072 {
+                        return Err(invalid());
+                    }
+                    jumps.insert(cluster);
+                    targets.insert(link);
+                }
+            }
+            cluster += 1;
+        }
+    }
+    let end = layout.cluster_count + 2;
+    for fat in fats {
+        let mut cluster = allocated_end;
+        while cluster < end {
+            let entries = (end - cluster).min((buffer.len() / 4) as u32);
+            let bytes = &mut buffer[..entries as usize * 4];
+            read(bytes, fat + u64::from(cluster) * 4)?;
+            if bytes.iter().any(|&byte| byte != 0) {
+                return Err(invalid());
+            }
+            cluster += entries;
+        }
+    }
+    Ok((jumps, targets))
+}
+
+/// Return live references and the bytes occupied by all reachable directory chains.
+/// Without a growth limit, use legacy single-cluster checks and charge no bytes.
+fn validate_tree(
+    file: &File,
+    offset: u64,
+    layout: Fat32Layout,
+    allocated_end: u32,
+    parent: u32,
+    growth_limit: Option<usize>,
+) -> io::Result<(HashSet<u32>, usize)> {
+    let growth = growth_limit.is_some();
     let cluster_bytes = u64::from(layout.sectors_per_cluster) * SECTOR_SIZE;
     let root = offset + u64::from(layout.first_data_sector) * SECTOR_SIZE;
     let invalid = || {
@@ -521,56 +665,13 @@ fn validate_directory_tree(
     if parent < 2 || parent >= allocated_end {
         return Err(invalid());
     }
-
-    let fat_start = offset + u64::from(layout.reserved_sectors) * SECTOR_SIZE;
-    let fat_bytes = u64::from(layout.sectors_per_fat) * SECTOR_SIZE;
-    // Allocations are contiguous and only link to the next cluster. Reject
-    // arbitrary incoming links, including from clusters marked free by FSInfo.
-    let fats = [fat_start, fat_start + fat_bytes];
+    let fat = offset + u64::from(layout.reserved_sectors) * SECTOR_SIZE;
+    let (mut jumps, targets) =
+        validate_allocation_maps(fat, layout, allocated_end, growth, |bytes, at| {
+            read_exact_at(file, bytes, at)
+        })?;
     let mut buffer = [0; 32 * 1024];
     let mut mirror = [0; 32 * 1024];
-    for fat in fats {
-        read_exact_at(file, &mut buffer[..12], fat)?;
-        if buffer[..12] != INITIAL_FAT_ENTRIES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected FAT32 root chain",
-            ));
-        }
-    }
-    let mut cluster = 3;
-    while cluster < allocated_end {
-        let entries = (allocated_end - cluster).min((buffer.len() / 4) as u32);
-        let bytes = &mut buffer[..entries as usize * 4];
-        let other = &mut mirror[..bytes.len()];
-        read_exact_at(file, bytes, fats[0] + u64::from(cluster) * 4)?;
-        read_exact_at(file, other, fats[1] + u64::from(cluster) * 4)?;
-        if bytes != other {
-            return Err(invalid());
-        }
-        for entry in bytes.chunks_exact(4) {
-            cluster += 1;
-            if entry != 0x0fff_ffffu32.to_le_bytes()
-                && (cluster == allocated_end || entry != cluster.to_le_bytes())
-            {
-                return Err(invalid());
-            }
-        }
-    }
-    let end = layout.cluster_count + 2;
-    for fat in fats {
-        let mut cluster = allocated_end;
-        while cluster < end {
-            let entries = (end - cluster).min((buffer.len() / 4) as u32);
-            let bytes = &mut buffer[..entries as usize * 4];
-            read_exact_at(file, bytes, fat + u64::from(cluster) * 4)?;
-            if bytes.iter().any(|&byte| byte != 0) {
-                return Err(invalid());
-            }
-            cluster += entries;
-        }
-    }
-    let directory = &mut buffer[..cluster_bytes as usize];
     // Walk every reachable directory before modifying metadata. Each nonzero live
     // reference must be unique and allocated, including regular file entries.
     // Directory clusters are queued only once, bounding traversal by the
@@ -578,23 +679,39 @@ fn validate_directory_tree(
     let mut referenced = HashSet::from([2]);
     let mut pending = vec![(2, 0)];
     let mut found_parent = false;
+    let mut directory_bytes = 0usize;
     while let Some((current, ancestor)) = pending.pop() {
-        read_exact_at(
-            file,
-            directory,
-            root + u64::from(current - 2) * cluster_bytes,
-        )?;
-        let entries = if current == 2 {
-            &directory[..]
+        let chain;
+        let directory = if let Some(limit) = growth_limit {
+            chain = read_directory_chain(file, root, fat, cluster_bytes, current, allocated_end)?;
+            if chain.1.len() > limit - directory_bytes {
+                return Err(invalid());
+            }
+            directory_bytes += chain.1.len();
+            for pair in chain.0.windows(2) {
+                jumps.remove(&pair[0]);
+            }
+            names::Names::read(&chain.1, names::Fat32Names::Long, false)?;
+            chain.1.as_slice()
         } else {
-            // The FAT copies already agree, and a directory must occupy one
-            // complete allocation rather than part of a regular file chain.
-            let mut links = [0; 8];
-            read_exact_at(file, &mut links, fats[0] + u64::from(current - 1) * 4)?;
+            let bytes = &mut buffer[..cluster_bytes as usize];
+            read_exact_at(file, bytes, root + u64::from(current - 2) * cluster_bytes)?;
+            &bytes[..]
+        };
+        let entries = if current == 2 {
+            directory
+        } else {
+            if !growth {
+                let mut links = [0; 8];
+                read_exact_at(file, &mut links, fat + u64::from(current - 1) * 4)?;
+                if links[..4] != 0x0fff_ffffu32.to_le_bytes()
+                    || links[4..] != 0x0fff_ffffu32.to_le_bytes()
+                {
+                    return Err(invalid());
+                }
+            }
             let parent_ref = if ancestor == 2 { 0 } else { ancestor };
-            if links[..4] != 0x0fff_ffffu32.to_le_bytes()
-                || links[4..] != 0x0fff_ffffu32.to_le_bytes()
-                || directory[..32] != short_entry(b".          ", 0x10, current, 0)
+            if directory[..32] != short_entry(b".          ", 0x10, current, 0)
                 || directory[32..64] != short_entry(b"..         ", 0x10, parent_ref, 0)
             {
                 return Err(invalid());
@@ -609,6 +726,12 @@ fn validate_directory_tree(
             let cluster = entry_cluster(entry);
             if cluster != 0
                 && (cluster < 3 || cluster >= allocated_end || !referenced.insert(cluster))
+            {
+                return Err(invalid());
+            }
+            if growth
+                && cluster != 0
+                && (targets.contains(&cluster) || fat_link(file, fat, cluster - 1)? == cluster)
             {
                 return Err(invalid());
             }
@@ -628,15 +751,19 @@ fn validate_directory_tree(
                     if cluster == 0 || count > allocated_end - cluster {
                         return Err(invalid());
                     }
-                    validate_file_chain(file, fats[0], cluster, count, &mut mirror)?;
+                    if growth {
+                        validate_file_links(file, fat, cluster, count, &mut mirror)?;
+                    } else {
+                        validate_file_chain(file, fat, cluster, count, &mut mirror)?;
+                    }
                 }
             }
         }
     }
-    if !found_parent {
+    if !found_parent || !jumps.is_empty() {
         return Err(invalid());
     }
-    Ok(referenced)
+    Ok((referenced, directory_bytes))
 }
 
 fn entry_cluster(entry: &[u8]) -> u32 {
@@ -962,7 +1089,7 @@ fn existing_directory(directory: &[u8], name: &[u8; 11]) -> io::Result<Option<u3
     Ok(found)
 }
 
-fn short_name(name: &str) -> io::Result<[u8; 11]> {
+pub(crate) fn short_name(name: &str) -> io::Result<[u8; 11]> {
     let (base, extension) = name.split_once('.').unwrap_or((name, ""));
     let valid = |part: &str| {
         part.bytes().all(|byte| {
@@ -989,7 +1116,7 @@ fn short_name(name: &str) -> io::Result<[u8; 11]> {
     Ok(result)
 }
 
-fn fsinfo_sector(free: u32, next: u32) -> [u8; 512] {
+pub(crate) fn fsinfo_sector(free: u32, next: u32) -> [u8; 512] {
     let mut info = [0; 512];
     info[..4].copy_from_slice(&0x4161_5252u32.to_le_bytes());
     info[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes());
@@ -1109,7 +1236,7 @@ fn write_all_at(file: &File, mut bytes: &[u8], position: &mut u64) -> io::Result
 }
 
 #[cfg(unix)]
-fn is_append_mode(file: &File) -> io::Result<bool> {
+pub(crate) fn is_append_mode(file: &File) -> io::Result<bool> {
     use std::os::fd::AsRawFd;
 
     // SAFETY: The borrowed file keeps the descriptor open for this flag query.
@@ -1121,7 +1248,7 @@ fn is_append_mode(file: &File) -> io::Result<bool> {
 }
 
 #[cfg(windows)]
-fn is_append_mode(file: &File) -> io::Result<bool> {
+pub(crate) fn is_append_mode(file: &File) -> io::Result<bool> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Wdk::Storage::FileSystem::{
         FILE_ACCESS_INFORMATION, FileAccessInformation, NtQueryInformationFile,
@@ -1151,7 +1278,7 @@ fn is_append_mode(file: &File) -> io::Result<bool> {
     Ok(access.AccessFlags & FILE_APPEND_DATA != 0 && access.AccessFlags & FILE_WRITE_DATA == 0)
 }
 
-fn boot_sector(layout: Fat32Layout, hidden_sectors: u32) -> [u8; 512] {
+pub(crate) fn boot_sector(layout: Fat32Layout, hidden_sectors: u32) -> [u8; 512] {
     let mut boot = [0; 512];
     boot[..3].copy_from_slice(&[0xeb, 0x58, 0x90]);
     boot[3..11].copy_from_slice(b"MSWIN4.1");

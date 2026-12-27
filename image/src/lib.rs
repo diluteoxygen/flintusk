@@ -4,9 +4,14 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
 use std::path::Path;
 mod fat32;
+mod install;
 mod iso;
 mod partition;
+mod regular;
+mod transfer;
 mod wim;
+pub use fat32::batch::Fat32CommitError;
+pub use fat32::names::Fat32Names;
 pub use fat32::{
     Fat32Allocation, Fat32DataWriter, Fat32Layout, allocate_fat32, create_fat32_directory,
     create_fat32_entry, create_fat32_root_directory, create_fat32_root_entry,
@@ -14,12 +19,23 @@ pub use fat32::{
     extract_windows_boot_wim_to_fat32, extract_windows_install_wim_to_fat32, fat32_layout,
     format_fat32,
 };
+pub use install::{
+    DEFAULT_PART_BYTES, InstallMode, MediaEntry, WindowsFiles, WindowsImagePlan, WindowsOptions,
+    WindowsPlan, create_windows_image, install_windows_media, plan_media_image, plan_windows_media,
+};
+pub use iso::tree::{IsoTreeEntry, read_iso_tree};
 pub use iso::{
     IsoEntry, IsoFileExtents, IsoLayout, copy_iso_file, detect_iso, find_uefi_x64,
     find_windows_boot_wim, find_windows_install_wim, find_windows_install_wim_extents,
     plan_windows_install_wim_split, read_iso_directory, read_iso_file, read_iso_root,
 };
+pub use partition::disk::{DiskFormat, DiskLayout, inspect_media_image};
 pub use partition::{GptLayout, build_gpt, build_mbr};
+pub use regular::{check_empty_media_file, check_new_media_path, open_media_source};
+pub use transfer::{MediaObserver, MediaPhase, MediaProgress};
+pub use wim::output::{
+    WimDirectory, WimFile, WimManifest, WimSink, plan_wim_output, write_wim_split,
+};
 pub use wim::{
     WimHeader, WimResource, WimResourcePlacement, WimSplitPart, plan_wim_split,
     plan_wim_split_with_integrity, read_wim_header, validate_wim_integrity_table,

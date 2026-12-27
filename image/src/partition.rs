@@ -1,5 +1,7 @@
 use std::io;
 
+pub(crate) mod disk;
+
 const SECTOR_SIZE: u64 = 512;
 const START_LBA: u32 = 2048;
 

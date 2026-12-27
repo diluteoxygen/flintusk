@@ -2,8 +2,11 @@ use crate::invalid;
 use crate::wim::{WimSplitPart, plan_wim_split};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
+pub(crate) mod tree;
+
 const SECTOR: u64 = 2048;
 const DESCRIPTORS: u64 = 16 * SECTOR;
+const MAX_DESCRIPTORS: usize = 64;
 const MAX_DIRECTORY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DIRECTORY_ENTRIES: usize = 100_000;
 
@@ -19,6 +22,7 @@ pub enum IsoLayout {
 /// A populated protective MBR entry requires a primary GPT header and partition
 /// array with valid checksums and in-image bounds. GPT validation is limited to
 /// primary metadata integrity and geometry.
+/// The first 64 volume descriptors must include the terminator.
 /// Malformed ISO or partition metadata returns an invalid-data error.
 ///
 /// Restores the original stream position before returning, including on detection
@@ -84,7 +88,7 @@ fn primary_descriptor<R: Read + Seek>(
     let mut offset = DESCRIPTORS;
     let mut primary = None;
     let mut descriptor = [0; SECTOR as usize];
-    loop {
+    for _ in 0..MAX_DESCRIPTORS {
         if size.saturating_sub(offset) < SECTOR {
             return Err(invalid("truncated ISO volume descriptor"));
         }
@@ -103,6 +107,7 @@ fn primary_descriptor<R: Read + Seek>(
         }
         offset += SECTOR;
     }
+    Err(invalid("ISO descriptor limit exceeded"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +160,26 @@ pub fn find_uefi_x64<R: Read + Seek>(source: &mut R) -> io::Result<Option<IsoEnt
 /// directory reads and restores the original stream position on success or error.
 pub fn find_windows_boot_wim<R: Read + Seek>(source: &mut R) -> io::Result<Option<IsoEntry>> {
     find_iso_path(source, &["SOURCES"], "BOOT.WIM")
+}
+
+// Called only after the install chain has been validated; the legacy
+// single-extent path lookup rejects a fragmented sibling in this directory.
+pub(crate) fn boot_with_install<R: Read + Seek>(source: &mut R) -> io::Result<IsoEntry> {
+    let (volume, root) = parse_volume(source)?;
+    let sources = unique_entry(parse_directory(source, &root, volume)?, |e| {
+        e.name == "SOURCES"
+    })?
+    .ok_or_else(|| invalid("missing SOURCES directory"))?;
+    let mut boot = None;
+    for (entry, flags) in parse_directory_records(source, &sources, volume, true)? {
+        if matches!(entry.name.as_str(), "BOOT.WIM" | "BOOT.WIM;1") {
+            if flags & 0x80 != 0 || entry.is_dir || entry.size_bytes == 0 || boot.is_some() {
+                return Err(invalid("invalid or ambiguous ISO BOOT.WIM"));
+            }
+            boot = Some(entry);
+        }
+    }
+    boot.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing ISO BOOT.WIM"))
 }
 
 /// Find SOURCES/INSTALL.WIM (optionally suffixed with ;1) in the primary ISO volume.
@@ -581,6 +606,33 @@ fn parse_directory_records<R: Read + Seek>(
     volume_size: u64,
     allow_multi_extent: bool,
 ) -> io::Result<Vec<(IsoEntry, u8)>> {
+    directory_records(source, directory, volume_size, allow_multi_extent, None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirectoryExtent {
+    offset: u64,
+    size: u64,
+}
+
+impl From<&IsoEntry> for DirectoryExtent {
+    fn from(entry: &IsoEntry) -> Self {
+        Self {
+            offset: entry.offset_bytes,
+            size: entry.size_bytes,
+        }
+    }
+}
+
+/// Supplying the actual parent enables strict tree validation. Legacy path
+/// lookups skip dot records without interpreting their directory references.
+fn directory_records<R: Read + Seek>(
+    source: &mut R,
+    directory: &IsoEntry,
+    volume_size: u64,
+    allow_multi_extent: bool,
+    tree_parent: Option<DirectoryExtent>,
+) -> io::Result<Vec<(IsoEntry, u8)>> {
     if !directory.is_dir || directory.size_bytes == 0 {
         return Err(invalid("invalid ISO directory"));
     }
@@ -603,6 +655,7 @@ fn parse_directory_records<R: Read + Seek>(
         let len = remaining.min(SECTOR) as usize;
         source.read_exact(&mut block[..len])?;
         let mut records = &block[..len];
+        let mut expect_parent = false;
         while let Some(&length) = records.first() {
             if length == 0 {
                 if records.iter().any(|&byte| byte != 0) {
@@ -614,6 +667,35 @@ fn parse_directory_records<R: Read + Seek>(
                 .get(..usize::from(length))
                 .ok_or_else(|| invalid("truncated ISO directory record"))?;
             let entry = parse_record(record, volume_size, allow_multi_extent)?;
+            if let Some(parent) = tree_parent {
+                let end = 33 + usize::from(record[32]);
+                if record[1] != 0
+                    || !matches!(record[25], 0 | 2 | 0x80)
+                    || record.len() != end.next_multiple_of(2)
+                    || record[end..].iter().any(|&b| b != 0)
+                    || (matches!(entry.name.as_str(), "." | "..") && !entry.is_dir)
+                {
+                    return Err(invalid(
+                        "unsupported ISO flags, attributes or system-use area",
+                    ));
+                }
+                if expect_parent {
+                    if entry.name != ".." || DirectoryExtent::from(&entry) != parent {
+                        return Err(invalid("invalid ISO parent directory reference"));
+                    }
+                    expect_parent = false;
+                } else if entry.name == "." {
+                    if remaining != directory.size_bytes
+                        || records.len() != len
+                        || DirectoryExtent::from(&entry) != DirectoryExtent::from(directory)
+                    {
+                        return Err(invalid("invalid ISO current directory reference"));
+                    }
+                    expect_parent = true;
+                } else if entry.name == ".." {
+                    return Err(invalid("misplaced ISO parent directory reference"));
+                }
+            }
             if !matches!(&record[33..33 + usize::from(record[32])], [0] | [1]) {
                 if entries.len() == MAX_DIRECTORY_ENTRIES {
                     return Err(invalid("ISO directory exceeds entry limit"));
@@ -625,6 +707,9 @@ fn parse_directory_records<R: Read + Seek>(
                 return Err(invalid("unsupported ISO directory record"));
             }
             records = &records[record.len()..];
+        }
+        if expect_parent {
+            return Err(invalid("missing ISO parent directory reference"));
         }
         remaining -= len as u64;
     }
@@ -691,4 +776,33 @@ fn validate_gpt<R: Read + Seek>(source: &mut R, size: u64) -> io::Result<()> {
         return Err(invalid("invalid GPT partition array checksum"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::{DESCRIPTORS, IsoLayout, MAX_DESCRIPTORS, SECTOR, detect_iso};
+    use std::io::{Cursor, ErrorKind};
+
+    #[test]
+    fn terminator_must_fit_within_the_descriptor_limit() {
+        let start = DESCRIPTORS as usize;
+        let sector = SECTOR as usize;
+        let mut image = vec![0; start + (MAX_DESCRIPTORS + 1) * sector];
+        for descriptor in image[start..].chunks_exact_mut(sector) {
+            descriptor[..7].copy_from_slice(b"\x00CD001\x01");
+        }
+        image[start] = 1;
+        image[start + MAX_DESCRIPTORS * sector] = 255;
+        let mut source = Cursor::new(image);
+        source.set_position(17);
+        assert_eq!(
+            detect_iso(&mut source).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(source.position(), 17);
+
+        source.get_mut()[start + (MAX_DESCRIPTORS - 1) * sector] = 255;
+        assert_eq!(detect_iso(&mut source).unwrap(), IsoLayout::Plain);
+        assert_eq!(source.position(), 17);
+    }
 }

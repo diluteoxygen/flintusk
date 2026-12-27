@@ -2,6 +2,12 @@ use crate::invalid;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 
+pub(crate) mod output;
+
+#[cfg(test)]
+#[path = "../tests/support/virtual_file.rs"]
+mod virtual_file;
+
 const HEADER_SIZE: usize = 208;
 const LOOKUP_RECORD_SIZE: usize = 50;
 const MAX_SPLIT_PLACEMENTS: u64 = 1_000_000;
@@ -3183,7 +3189,8 @@ mod tests {
         bytes[96..148].fill(0);
         let offset = u64::from(u32::MAX) + 1;
         resource(&mut bytes, 48, 2, 16, offset, 16);
-        let mut file = fixture(&bytes, offset + 16);
+        let mut file = virtual_file::VirtualFile::new(bytes.to_vec(), offset + 16);
+        file.seek(SeekFrom::Start(17)).unwrap();
         let parsed = read_wim_header(&mut file).unwrap();
         assert_eq!(parsed.lookup_table.offset, offset);
         assert_eq!(parsed.boot_metadata.stored_size, 0);
