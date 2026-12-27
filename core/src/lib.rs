@@ -1,3 +1,6 @@
+mod confirmation;
+pub use confirmation::{Confirmation, ConfirmationError};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
     pub id: String,
