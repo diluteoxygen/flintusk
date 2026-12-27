@@ -10,20 +10,9 @@ a nonempty raw image in bytes.
 Run `make check` with rustfmt, Clippy and the `x86_64-pc-windows-gnu`
 Rust target installed. Windows is checked without linking.
 
-## Linux USB writing (alpha)
+## USB access
 
-`flintusk flash <raw-image> <device-id>` destroys data on the selected USB
-drive. Hardware validation is pending. Use `flintusk list` to find the ID.
-Check the displayed target, then type its exact decimal byte count and
-label at the terminal. A blank line cancels before authorization. UDisks2
-may request authentication. No automatic unmount is attempted.
-
-Use a stable regular file without links. Supply an uncompressed `.img`
-or `.raw` with a 55 AA boot signature, or a detected hybrid `.iso`, in
-whole 512-byte sectors. A signature alone cannot establish bootability.
-The command writes from offset zero, syncs and verifies the written range
-by reading it back. Bytes beyond that range remain unchanged. Interrupting
-the write can leave an unusable drive.
+Physical writes are disabled. UDisks2 cannot rule out another writer on the disk or its partitions. Use regular image files for testing.
 
 ## Windows media
 

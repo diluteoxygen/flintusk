@@ -2,8 +2,9 @@ use super::{
     BLOCK, DRIVE, LinuxDevices, PARTITION, block_name, collect, invalid, property, snapshot, sysfs,
 };
 use crate::{Device, RawDevice};
+use evidence::{Exclusion, LinuxExclusion, Topology};
 use flintusk_core::Confirmation;
-use linux_raw_sys::ioctl::{BLKGETDISKSEQ, BLKGETSIZE64};
+use linux_raw_sys::ioctl::{BLKGETDISKSEQ, BLKGETSIZE64, BLKPBSZGET, BLKSSZGET};
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -13,12 +14,17 @@ use std::{
         unix::fs::{FileTypeExt, MetadataExt},
     },
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
 };
 use zbus::{
     blocking::Connection,
     fdo::ManagedObjects,
     zvariant::{ObjectPath, Value},
 };
+
+mod evidence;
+#[cfg(test)]
+mod regression;
 
 #[derive(Debug, PartialEq)]
 struct Identity {
@@ -33,6 +39,7 @@ pub struct UsbTarget {
     devices: Vec<Device>,
     index: usize,
     identity: Identity,
+    topology: Topology,
 }
 
 fn changed() -> io::Error {
@@ -57,6 +64,9 @@ fn sequence(path: &Path) -> io::Result<u64> {
 }
 
 fn identify(objects: &ManagedObjects, name: &str, sequence: u64) -> io::Result<Identity> {
+    if sequence == 0 {
+        return Err(changed());
+    }
     let mut result = None;
     for (path, interfaces) in objects {
         let Some(block) = interfaces.get(BLOCK) else {
@@ -103,8 +113,13 @@ impl LinuxDevices {
         // Bracket enumeration so a reused kernel name cannot cross the prompt.
         let before = sequence(&path)?;
         let objects = snapshot().map_err(io::Error::other)?;
+        let mut selected = None;
         let devices = collect(&objects, |node| {
-            sysfs::inspect(Path::new("/sys"), Path::new("/proc"), node)
+            let status = sysfs::inspect(Path::new("/sys"), Path::new("/proc"), node)?;
+            if node == name {
+                selected = Some(status.clone());
+            }
+            Ok(status)
         })?;
         let index = devices
             .iter()
@@ -117,18 +132,24 @@ impl LinuxDevices {
             ));
         }
         let identity = identify(&objects, name, before)?;
-        let dev = fs::read_to_string(path.join("dev"))?;
-        let number = identity.number;
-        if number == 0
-            || dev.trim_end() != format!("{}:{}", libc::major(number), libc::minor(number))
-            || sequence(&path)? != before
-        {
+        let topology = Topology::read(
+            &objects,
+            &identity,
+            &selected.ok_or_else(changed)?,
+            &path,
+            &devices[index],
+        )?;
+        if sequence(&path)? != before {
             return Err(changed());
         }
+        let device = &devices[index];
+        Confirmation::new(&devices, id, &device.size_bytes.to_string(), &device.label)
+            .map_err(denied)?;
         Ok(UsbTarget {
             devices,
             index,
             identity,
+            topology,
         })
     }
 }
@@ -138,85 +159,206 @@ impl UsbTarget {
         &self.devices[self.index]
     }
 
-    pub fn open(self, size_bytes: &str, label: &str) -> io::Result<impl RawDevice + use<>> {
-        self.acquire(
-            size_bytes,
-            label,
-            |id| LinuxDevices.select_usb(id),
-            open_exclusive,
-        )
+    /// Logical and physical sector sizes in bytes, respectively.
+    pub fn sector_sizes(&self) -> (u32, u32) {
+        (self.topology.logical, self.topology.physical)
     }
 
-    fn acquire<T>(
+    pub fn open(self, size_bytes: &str, label: &str) -> io::Result<impl RawDevice + use<>> {
+        self.open_cancellable(size_bytes, label, &AtomicBool::new(false))
+    }
+
+    pub fn open_cancellable(
         self,
         size_bytes: &str,
         label: &str,
+        cancel: &AtomicBool,
+    ) -> io::Result<impl RawDevice + use<>> {
+        self.acquire(
+            size_bytes,
+            label,
+            cancel,
+            |id| LinuxDevices.select_usb(id),
+            &LinuxExclusion,
+            udisks_open,
+        )
+    }
+
+    fn revalidate(&self, fresh: &Self) -> io::Result<()> {
+        if fresh.identity != self.identity
+            || fresh.topology != self.topology
+            || fresh.device() != self.device()
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    fn acquire<F: Descriptor, E: Exclusion<F>>(
+        self,
+        size_bytes: &str,
+        label: &str,
+        cancel: &AtomicBool,
         mut refresh: impl FnMut(&str) -> io::Result<Self>,
-        open: impl FnOnce(&Identity, &Device) -> io::Result<T>,
-    ) -> io::Result<T> {
+        exclusion: &E,
+        transport: impl FnOnce(OpenRequest<'_>) -> io::Result<F>,
+    ) -> io::Result<UsbDisk<F, E::Guard>> {
+        let check_cancel = || {
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "flash cancelled",
+                ));
+            }
+            Ok(())
+        };
+        check_cancel()?;
         let device = self.device();
         let confirmed =
             Confirmation::new(&self.devices, &device.id, size_bytes, label).map_err(denied)?;
         let before = refresh(&device.id)?;
-        if before.identity != self.identity || before.device() != device {
-            return Err(changed());
-        }
+        self.revalidate(&before)?;
         confirmed.recheck(&before.devices).map_err(denied)?;
-        let handle = open(&self.identity, device)?;
-        // A polkit prompt may have kept OpenDevice pending for an arbitrary time.
+        check_cancel()?;
+        exclusion.probe(&before)?.require_idle()?;
+        check_cancel()?;
+        let file = transport(open_exclusive(&self.identity))?;
+        check_cancel()?;
+        self.validate_descriptor(&file)?;
+        // Authorization may have blocked indefinitely. Atomically check and
+        // exclude other writers before taking the final snapshot.
+        let guard = exclusion.claim(&self, &file)?;
+        let disk = UsbDisk {
+            file,
+            _guard: guard,
+            device: device.clone(),
+            sequence: self.identity.sequence,
+            alignment: u64::from(self.topology.physical),
+        };
+        check_cancel()?;
         let after = refresh(&device.id)?;
-        if after.identity != self.identity || after.device() != device {
+        self.revalidate(&after)?;
+        Confirmation::new(&after.devices, &device.id, size_bytes, label).map_err(denied)?;
+        self.validate_descriptor(&disk.file)?;
+        check_cancel()?;
+        Ok(disk)
+    }
+
+    fn validate_descriptor(&self, file: &impl Descriptor) -> io::Result<()> {
+        let info = file.describe()?;
+        if !info.block
+            || info.mode & libc::O_ACCMODE != libc::O_RDWR
+            || info.mode & libc::O_APPEND != 0
+            || info.flags & libc::FD_CLOEXEC == 0
+            || info.sectors != self.sector_sizes()
+        {
             return Err(changed());
         }
-        Confirmation::new(&after.devices, &device.id, size_bytes, label).map_err(denied)?;
-        Ok(handle)
+        self.identity
+            .check_handle(self.device(), info.number, info.size, file.generation()?)
     }
 }
 
-struct UsbDisk {
+struct UsbDisk<F, G> {
+    // Rust drops fields in declaration order: close the fd before releasing exclusion.
+    file: F,
+    _guard: G,
     device: Device,
-    file: File,
     sequence: u64,
+    alignment: u64,
 }
 
-fn open_exclusive(identity: &Identity, device: &Device) -> io::Result<UsbDisk> {
-    let flags = libc::O_EXCL | libc::O_CLOEXEC;
-    let options = HashMap::from([("flags", Value::I32(flags))]);
+struct OpenRequest<'a> {
+    destination: &'static str,
+    path: &'a str,
+    interface: &'static str,
+    method: &'static str,
+    mode: &'static str,
+    options: HashMap<&'static str, Value<'static>>,
+}
+
+fn open_exclusive(identity: &Identity) -> OpenRequest<'_> {
+    OpenRequest {
+        destination: "org.freedesktop.UDisks2",
+        path: &identity.block,
+        interface: BLOCK,
+        method: "OpenDevice",
+        mode: "rw",
+        options: HashMap::from([("flags", Value::I32(libc::O_EXCL | libc::O_CLOEXEC))]),
+    }
+}
+
+fn udisks_open(request: OpenRequest<'_>) -> io::Result<File> {
     let bus = Connection::system().map_err(io::Error::other)?;
     let reply = bus
         .call_method(
-            Some("org.freedesktop.UDisks2"),
-            identity.block.as_str(),
-            Some(BLOCK),
-            "OpenDevice",
-            &("rw", options),
+            Some(request.destination),
+            request.path,
+            Some(request.interface),
+            request.method,
+            &(request.mode, request.options),
         )
-        .map_err(io::Error::other)?;
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("UDisks2 OpenDevice failed; no fallback attempted: {e}"),
+            )
+        })?;
     let fd: zbus::zvariant::OwnedFd = reply.body().deserialize().map_err(io::Error::other)?;
-    let file = File::from(OwnedFd::from(fd));
-    let metadata = file.metadata()?;
-    if !metadata.file_type().is_block_device() {
-        return Err(changed());
+    Ok(File::from(OwnedFd::from(fd)))
+}
+
+struct Metadata {
+    block: bool,
+    number: u64,
+    mode: i32,
+    flags: i32,
+    size: u64,
+    sectors: (u32, u32),
+}
+
+trait Descriptor: Read + Write + Seek + Send {
+    fn describe(&self) -> io::Result<Metadata>;
+    fn generation(&self) -> io::Result<u64>;
+    fn sync(&self) -> io::Result<()>;
+}
+
+impl Descriptor for File {
+    fn describe(&self) -> io::Result<Metadata> {
+        let meta = self.metadata()?;
+        if !meta.file_type().is_block_device() {
+            return Err(changed());
+        }
+        // SAFETY: both queries only read flags from this live descriptor.
+        let mode = unsafe { libc::fcntl(self.as_raw_fd(), libc::F_GETFL) };
+        if mode < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: F_GETFD takes no additional arguments.
+        let flags = unsafe { libc::fcntl(self.as_raw_fd(), libc::F_GETFD) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Metadata {
+            block: true,
+            number: meta.rdev(),
+            mode,
+            flags,
+            size: block_value(self, BLKGETSIZE64)?,
+            sectors: (
+                sector_size(self, BLKSSZGET)?,
+                sector_size(self, BLKPBSZGET)?,
+            ),
+        })
     }
-    // SAFETY: F_GETFL only reads the status flags of this live descriptor.
-    let mode = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-    if mode < 0 {
-        return Err(io::Error::last_os_error());
+
+    fn generation(&self) -> io::Result<u64> {
+        block_value(self, BLKGETDISKSEQ)
     }
-    if mode & libc::O_ACCMODE != libc::O_RDWR || mode & libc::O_APPEND != 0 {
-        return Err(changed());
+
+    fn sync(&self) -> io::Result<()> {
+        self.sync_all()
     }
-    identity.check_handle(
-        device,
-        metadata.rdev(),
-        block_value(&file, BLKGETSIZE64)?,
-        block_value(&file, BLKGETDISKSEQ)?,
-    )?;
-    Ok(UsbDisk {
-        device: device.clone(),
-        file,
-        sequence: identity.sequence,
-    })
 }
 
 impl Identity {
@@ -244,29 +386,55 @@ fn block_value(file: &File, request: u32) -> io::Result<u64> {
     Ok(value)
 }
 
-impl UsbDisk {
+fn sector_size(file: &File, request: u32) -> io::Result<u32> {
+    assert!(matches!(request, BLKSSZGET | BLKPBSZGET));
+    let mut value = 0u32;
+    // SAFETY: these two ioctls write one 32-bit block size to this live pointer.
+    if unsafe { libc::ioctl(file.as_raw_fd(), request as _, &mut value) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(value)
+}
+
+impl<F: Descriptor, G> UsbDisk<F, G> {
     fn check_media(&self) -> io::Result<()> {
-        if block_value(&self.file, BLKGETDISKSEQ)? != self.sequence {
+        if self.file.generation()? != self.sequence {
             return Err(changed());
         }
         Ok(())
     }
 }
 
-impl RawDevice for UsbDisk {
+impl<F: Descriptor, G: Send> RawDevice for UsbDisk<F, G> {
     fn device(&self) -> &Device {
         &self.device
     }
     fn sync_all(&self) -> io::Result<()> {
         self.check_media()?;
-        self.file.sync_all()
+        self.file.sync()?;
+        self.check_media()
     }
 }
 
-impl Write for UsbDisk {
+impl<F: Descriptor, G> Write for UsbDisk<F, G> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.check_media()?;
-        self.file.write(buf)
+        let offset = self.file.stream_position()?;
+        let length = buf.len() as u64;
+        if !offset.is_multiple_of(self.alignment)
+            || !length.is_multiple_of(self.alignment)
+            || offset
+                .checked_add(length)
+                .is_none_or(|end| end > self.device.size_bytes)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unaligned or out-of-bounds USB write",
+            ));
+        }
+        let written = self.file.write(buf)?;
+        self.check_media()?;
+        Ok(written)
     }
     fn flush(&mut self) -> io::Result<()> {
         self.check_media()?;
@@ -274,26 +442,30 @@ impl Write for UsbDisk {
     }
 }
 
-impl Read for UsbDisk {
+impl<F: Descriptor, G> Read for UsbDisk<F, G> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.check_media()?;
-        self.file.read(buf)
+        let read = self.file.read(buf)?;
+        self.check_media()?;
+        Ok(read)
     }
 }
 
-impl Seek for UsbDisk {
+impl<F: Descriptor, G> Seek for UsbDisk<F, G> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.check_media()?;
         self.file.seek(pos)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::regression::World;
     use super::*;
     use crate::linux::Properties;
     use zbus::zvariant::{OwnedValue, Str};
 
-    fn target() -> UsbTarget {
+    pub(super) fn target() -> UsbTarget {
         UsbTarget {
             devices: vec![Device {
                 id: "/dev/sdb".into(),
@@ -310,6 +482,17 @@ mod tests {
                 drive: "/drive".into(),
                 number: 2064,
                 sequence: 42,
+            },
+            topology: Topology {
+                logical: 512,
+                physical: 4096,
+                partitions: vec![evidence::Partition {
+                    name: "sdb1".into(),
+                    block: "/child".into(),
+                    number: 2065,
+                    offset: 512,
+                    size: 3584,
+                }],
             },
         }
     }
@@ -345,6 +528,7 @@ mod tests {
             let result = identify(&objects, "sdb", 42);
             if bus == "usb" {
                 assert_eq!(result.unwrap(), target().identity);
+                assert!(identify(&objects, "sdb", 0).is_err());
             } else {
                 assert!(result.is_err());
             }
@@ -362,8 +546,10 @@ mod tests {
             let result = target().acquire(
                 size,
                 label,
+                &AtomicBool::new(false),
                 |_| panic!("refreshed"),
-                |_, _| -> io::Result<()> { panic!("opened") },
+                &LinuxExclusion,
+                |_| -> io::Result<File> { panic!("opened") },
             );
             assert!(result.is_err());
         }
@@ -371,10 +557,17 @@ mod tests {
 
     #[test]
     fn refuses_changes_before_and_during_authorization() {
-        let changes: [fn(&mut UsbTarget); 6] = [
+        let changes: [fn(&mut UsbTarget); 13] = [
             |t| t.identity.sequence += 1,
+            |t| t.identity.sequence = 0,
             |t| t.identity.number += 1,
             |t| t.identity.drive.push('2'),
+            |t| t.identity.block.push('2'),
+            |t| t.topology.partitions.clear(),
+            |t| t.topology.partitions[0].number += 1,
+            |t| t.topology.partitions[0].offset = 0,
+            |t| t.topology.logical = 4096,
+            |t| t.devices[0].label.push('!'),
             |t| t.devices[0].mounted = true,
             |t| t.devices[0].size_bytes += 512,
             |t| t.devices.push(t.devices[0].clone()),
@@ -382,10 +575,11 @@ mod tests {
         for change in changes {
             for phase in 1..=2 {
                 let mut refreshes = 0;
-                let mut opened = false;
+                let world = World::default();
                 let result = target().acquire(
                     "4096",
                     "Rescue",
+                    &AtomicBool::new(false),
                     |_| {
                         refreshes += 1;
                         let mut fresh = target();
@@ -394,13 +588,12 @@ mod tests {
                         }
                         Ok(fresh)
                     },
-                    |_, _| {
-                        opened = true;
-                        Ok(())
-                    },
+                    &world,
+                    |request| world.open(request),
                 );
                 assert!(result.is_err());
-                assert_eq!(opened, phase == 2);
+                let opens = usize::from(phase == 2);
+                world.assert_closed(opens, opens, 0);
                 assert_eq!(refreshes, phase);
             }
         }
@@ -418,12 +611,8 @@ mod tests {
             );
         }
         selected
-            .acquire(
-                "4096",
-                "Rescue",
-                |_| Ok(target()),
-                |identity, device| identity.check_handle(device, 2064, 4096, 42),
-            )
+            .identity
+            .check_handle(selected.device(), 2064, 4096, 42)
             .unwrap();
     }
 }

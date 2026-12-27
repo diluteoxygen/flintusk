@@ -62,13 +62,14 @@ fn block_name(block: &Properties) -> io::Result<String> {
         .ok()
         .and_then(|s| s.to_str().ok())
         .and_then(|s| s.strip_prefix("/dev/"))
+        .filter(|name| !name.is_empty() && !name.contains('/') && !matches!(*name, "." | ".."))
         .ok_or_else(|| invalid("Device"))?;
     Ok(name.to_owned())
 }
 
 fn collect(
     objects: &ManagedObjects,
-    inspect: impl Fn(&str) -> io::Result<sysfs::Status>,
+    mut inspect: impl FnMut(&str) -> io::Result<sysfs::Status>,
 ) -> io::Result<Vec<Device>> {
     let mut blocks = HashMap::new();
     for interfaces in objects.values() {
@@ -110,7 +111,7 @@ fn collect(
                 continue;
             };
             status.system |= property::<bool>(props, "HintSystem")?;
-            if parent != path {
+            if parent != path || ifaces.contains_key(PARTITION) != (node != name) {
                 unavailable = Some(AccessError::Inconsistent);
             } else if property::<bool>(props, "ReadOnly")? {
                 unavailable = Some(AccessError::ReadOnly);

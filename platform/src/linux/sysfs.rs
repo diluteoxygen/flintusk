@@ -1,12 +1,18 @@
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::Path,
+};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Status {
     pub(super) removable: bool,
     pub(super) mounted: bool,
     pub(super) system: bool,
     pub(super) in_use: bool,
     pub(super) partitions: Vec<String>,
+    // Whole disk first, then one dev_t per sorted partition.
+    pub(super) numbers: Vec<u64>,
 }
 
 fn invalid() -> io::Error {
@@ -16,15 +22,35 @@ fn invalid() -> io::Error {
     )
 }
 
-fn device_number(value: &str) -> io::Result<(u32, u32)> {
+fn device_number(value: &str) -> io::Result<u64> {
     let (major, minor) = value.split_once(':').ok_or_else(invalid)?;
-    Ok((
-        major.parse().map_err(|_| invalid())?,
-        minor.parse().map_err(|_| invalid())?,
-    ))
+    let major = major.parse().map_err(|_| invalid())?;
+    let minor = minor.parse().map_err(|_| invalid())?;
+    if value != format!("{major}:{minor}") {
+        return Err(invalid());
+    }
+    Ok(libc::makedev(major, minor))
 }
 
 pub(super) fn inspect(sys: &Path, proc: &Path, name: &str) -> io::Result<Status> {
+    inspect_with(sys, proc, name, |source, swap_file| {
+        let metadata = fs::metadata(source)?;
+        if swap_file && metadata.is_file() {
+            return Ok(metadata.dev());
+        }
+        if !metadata.file_type().is_block_device() {
+            return Err(invalid());
+        }
+        Ok(metadata.rdev())
+    })
+}
+
+fn inspect_with(
+    sys: &Path,
+    proc: &Path,
+    name: &str,
+    resolve: impl Fn(&str, bool) -> io::Result<u64>,
+) -> io::Result<Status> {
     if name.contains('/') || matches!(name, "" | "." | "..") {
         return Err(invalid());
     }
@@ -43,27 +69,45 @@ pub(super) fn inspect(sys: &Path, proc: &Path, name: &str) -> io::Result<Status>
     };
     for entry in fs::read_dir(&disk)? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() && entry.path().join("partition").try_exists()? {
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if entry.path().join("partition").try_exists()? {
+            let index = fs::read_to_string(entry.path().join("partition"))?;
+            if !matches!(index.trim_end().parse::<u32>(), Ok(1..)) {
+                return Err(invalid());
+            }
             status
                 .partitions
                 .push(entry.file_name().into_string().map_err(|_| invalid())?);
+        } else if entry.path().join("dev").try_exists()? {
+            return Err(invalid());
         }
     }
     status.partitions.sort_unstable();
-    let mut numbers = Vec::new();
     let mut nodes = vec![format!("/dev/{name}")];
     nodes.extend(status.partitions.iter().map(|part| format!("/dev/{part}")));
     for path in
         std::iter::once(disk.clone()).chain(status.partitions.iter().map(|part| disk.join(part)))
     {
         let dev = fs::read_to_string(path.join("dev"))?;
-        numbers.push(device_number(dev.trim())?);
+        let number = device_number(dev.trim_end())?;
+        if number == 0 || status.numbers.contains(&number) {
+            return Err(invalid());
+        }
+        status.numbers.push(number);
         status.in_use |= fs::read_dir(path.join("holders"))?
             .next()
             .transpose()?
             .is_some();
     }
 
+    let matches_node = |source: &str| -> io::Result<bool> {
+        if nodes.iter().any(|node| node == source) {
+            return Ok(true);
+        }
+        Ok(status.numbers.contains(&resolve(source, false)?))
+    };
     let mounts = fs::read_to_string(proc.join("self/mountinfo"))?;
     if mounts.is_empty() {
         return Err(invalid());
@@ -73,11 +117,15 @@ pub(super) fn inspect(sys: &Path, proc: &Path, name: &str) -> io::Result<Status>
         let number = device_number(fields.nth(2).ok_or_else(invalid)?)?;
         let target = fields.nth(1).ok_or_else(invalid)?;
         // Btrfs can report an anonymous device number for a mounted subvolume.
-        let source = fields
-            .skip_while(|field| *field != "-")
-            .nth(2)
-            .ok_or_else(invalid)?;
-        if numbers.contains(&number) || nodes.iter().any(|node| node == source) {
+        fields.find(|field| *field == "-").ok_or_else(invalid)?;
+        let filesystem = fields.next().ok_or_else(invalid)?;
+        let source = fields.next().ok_or_else(invalid)?;
+        let anonymous_block = libc::major(number) == 0
+            && (source.starts_with('/') || matches!(filesystem, "btrfs" | "bcachefs"));
+        if status.numbers.contains(&number)
+            || nodes.iter().any(|node| node == source)
+            || (anonymous_block && matches_node(source)?)
+        {
             status.mounted = true;
             status.system |= matches!(target, "/" | "/boot" | "/boot/efi" | "/efi");
         }
@@ -93,8 +141,13 @@ pub(super) fn inspect(sys: &Path, proc: &Path, name: &str) -> io::Result<Status>
         return Err(invalid());
     }
     for line in lines {
-        let source = line.split_ascii_whitespace().next().ok_or_else(invalid)?;
-        status.in_use |= nodes.iter().any(|node| node == source);
+        let mut fields = line.split_ascii_whitespace();
+        let source = fields.next().ok_or_else(invalid)?;
+        match fields.next() {
+            Some("partition") => status.in_use |= matches_node(source)?,
+            Some("file") => status.in_use |= status.numbers.contains(&resolve(source, true)?),
+            _ => return Err(invalid()),
+        }
     }
     Ok(status)
 }
@@ -119,7 +172,13 @@ mod tests {
         let mounts = root.join("self/mountinfo");
         let swaps = root.join("swaps");
         fs::write(&swaps, "Filename Type Size Used Priority\n")?;
-        let read = || inspect(&root, &root, "sdb");
+        let read = || {
+            inspect_with(&root, &root, "sdb", |source, _| match source {
+                "/dev/sdc1" => Ok(2081),
+                "/dev/disk/by-id/child" | "/run/aliases/child" => Ok(2065),
+                _ => Err(io::ErrorKind::PermissionDenied.into()),
+            })
+        };
         assert!(read().is_err());
         fs::write(&mounts, "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n")?;
         let status = read()?;
@@ -150,6 +209,35 @@ mod tests {
         fs::write(&mounts, "2 1 0:42 / /efi rw - btrfs /dev/sdc1 rw\n")?;
         let status = read()?;
         assert!(!status.mounted && !status.system);
+        fs::write(
+            &mounts,
+            "2 1 0:42 / /efi rw - btrfs /dev/disk/by-id/child rw\n",
+        )?;
+        assert!(read()?.system);
+        fs::write(
+            &mounts,
+            "2 1 0:42 / /efi rw - btrfs /run/aliases/child rw\n",
+        )?;
+        assert!(read()?.system);
+        fs::write(&mounts, "2 1 0:42 / /efi rw - btrfs /run/missing rw\n")?;
+        assert_eq!(
+            read().err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        fs::write(&mounts, "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n")?;
+        fs::write(
+            &swaps,
+            "Filename Type Size Used Priority\n/dev/disk/by-id/child partition 8 0 -2\n",
+        )?;
+        assert!(read()?.in_use);
+        fs::write(
+            &swaps,
+            "Filename Type Size Used Priority\n/dev/unknown partition 8 0 -2\n",
+        )?;
+        assert_eq!(
+            read().err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
 
         fs::write(
             &swaps,
