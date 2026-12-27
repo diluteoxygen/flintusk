@@ -472,14 +472,16 @@ fn directory_is_new_or_nothing() {
     assert!(!cancelled.try_exists().unwrap());
 }
 
+struct Stop(std::path::PathBuf);
+
+impl MediaObserver for Stop {
+    fn cancelled(&self) -> bool {
+        self.0.try_exists().unwrap()
+    }
+}
+
 #[test]
 fn cancellation_during_directory_publication_unlinks_owned_siblings() {
-    struct Stop(std::path::PathBuf);
-    impl MediaObserver for Stop {
-        fn cancelled(&self) -> bool {
-            self.0.try_exists().unwrap()
-        }
-    }
     let temp = tempfile::tempdir().unwrap();
     let output = temp.path().join("parts");
     let mut sink = WimDirectory::new(&output);
@@ -488,6 +490,29 @@ fn cancellation_during_directory_publication_unlinks_owned_siblings() {
     let error = write_wim_split(&mut source, 286, GUID, &mut sink, &mut stop).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Interrupted);
     assert!(!output.try_exists().unwrap());
+}
+
+#[test]
+fn cancellation_after_first_part_is_visible_preserves_complete_split() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("parts");
+    let mut source = Cursor::new(wim(&[(2, 10), (0, 20)]));
+    let mut expected = Memory::default();
+    write_wim_split(&mut source, 286, GUID, &mut expected, &mut ()).unwrap();
+
+    let mut sink = WimDirectory::new(&output);
+    let mut stop = Stop(output.join("install.swm"));
+    write_wim_split(&mut source, 286, GUID, &mut sink, &mut stop).unwrap();
+    assert!(stop.cancelled());
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 2);
+    assert_eq!(
+        fs::read(output.join("install.swm")).unwrap(),
+        expected.bytes[0]
+    );
+    assert_eq!(
+        fs::read(output.join("install2.swm")).unwrap(),
+        expected.bytes[1]
+    );
 }
 
 #[test]

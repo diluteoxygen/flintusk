@@ -76,7 +76,7 @@ impl WimSink for WimDirectory {
             part.linked = true;
             fs::remove_file(&part.staging)?;
         }
-        observer.check()?;
+        // Once the first part is visible, readers can use the complete split.
         self.owned = false;
         self.pending.clear();
         Ok(())
