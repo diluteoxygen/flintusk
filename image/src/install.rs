@@ -81,12 +81,16 @@ struct Prepared {
 
 impl Prepared {
     fn new<R: Read + Seek>(source: &mut R, options: WindowsOptions) -> io::Result<Self> {
+        match detect_iso(source)? {
+            IsoLayout::Plain => {}
+            IsoLayout::Hybrid => {
+                return Err(invalid("hybrid ISO requires the explicit hybrid copy mode"));
+            }
+            IsoLayout::NotIso => return Err(invalid("expected an ISO9660 Windows source")),
+        }
         let tree = (options.files == WindowsFiles::Tree)
             .then(|| crate::read_iso_tree(source))
             .transpose()?;
-        if detect_iso(source)? == IsoLayout::NotIso {
-            return Err(invalid("expected an ISO9660 Windows source"));
-        }
         let install = find_windows_install_wim_extents(source)?.ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "missing ISO SOURCES/INSTALL.WIM")
         })?;
@@ -242,7 +246,8 @@ impl Prepared {
     }
 }
 
-/// Read-only logical output inventory. Does not examine a destination.
+/// Read-only logical output inventory for a plain ISO. Hybrid images require
+/// explicit byte-copy mode. Does not examine a destination.
 /// Like installation, restores the outer ISO cursor on every return.
 pub fn plan_windows_media<R: Read + Seek>(
     source: &mut R,

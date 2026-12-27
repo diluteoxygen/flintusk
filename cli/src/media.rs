@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::Instant;
 
 pub fn usage() -> String {
-    let list = if cfg!(target_os = "linux") {
+    let list = if cfg!(any(target_os = "linux", windows)) {
         "list | "
     } else {
         ""

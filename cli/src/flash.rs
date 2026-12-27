@@ -1,0 +1,123 @@
+use super::device_line;
+use flintusk_writer::flash::Prepared;
+use std::ffi::OsStr;
+use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+fn listen() -> io::Result<()> {
+    extern "C" fn interrupt(_: libc::c_int) {
+        CANCEL.store(true, Ordering::Release);
+    }
+    // SAFETY: the handler is static and only uses an atomic store. This
+    // single-command process exits after the transfer and worker cleanup.
+    if unsafe { libc::signal(libc::SIGINT, interrupt as *const () as libc::sighandler_t) }
+        == libc::SIG_ERR
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn listen() -> io::Result<()> {
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler,
+    };
+    unsafe extern "system" fn interrupt(event: u32) -> i32 {
+        if matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
+            CANCEL.store(true, Ordering::Release);
+            return 1;
+        }
+        0
+    }
+    // SAFETY: static handler and token outlive all console control threads.
+    if unsafe { SetConsoleCtrlHandler(Some(interrupt), 1) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn reject(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn answer(input: &mut impl BufRead, out: &mut impl Write, prompt: &str) -> io::Result<String> {
+    write!(out, "{prompt}: ")?;
+    out.flush()?;
+    let mut line = String::new();
+    input.take(4096).read_line(&mut line)?;
+    if line.pop() != Some('\n') {
+        return Err(reject("missing or truncated confirmation"));
+    }
+    if line.ends_with('\r') {
+        line.pop();
+    }
+    if line.is_empty() || line.len() > 4094 || line.contains(char::is_control) {
+        return Err(reject("confirmation cancelled or invalid"));
+    }
+    Ok(line)
+}
+
+pub fn run(path: &Path, id: &OsStr) -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    let mut out = io::stderr().lock();
+    if !input.is_terminal() || !out.is_terminal() {
+        return Err(reject("flash requires a terminal on stdin and stderr"));
+    }
+    let id = id.to_str().ok_or_else(|| reject("invalid device ID"))?;
+    let prepared = Prepared::new(path, id, &CANCEL)?;
+    let bytes = prepared.bytes();
+    let physical = prepared.device().size_bytes;
+    writeln!(out, "Source: {path:?} ({bytes} bytes)")?;
+    writeln!(out, "Target: {}", device_line(prepared.device()))?;
+    writeln!(
+        out,
+        "This will destroy data and write {physical} bytes including padding."
+    )?;
+    writeln!(
+        out,
+        "Blank line cancels. Ctrl+C during transfer may leave an incomplete target."
+    )?;
+    let size = answer(&mut input, &mut out, "Type the exact target size in bytes")?;
+    let label = answer(
+        &mut input,
+        &mut out,
+        "Type the exact target label without quotes",
+    )?;
+    listen()?;
+    let written = prepared.execute(&size, &label, &CANCEL, |p| {
+        write!(out, "\r{:?}: {}/{bytes} bytes", p.phase, p.bytes)?;
+        if let Some(eta) = p.eta {
+            write!(out, " ETA {}s", eta.as_secs())?;
+        }
+        out.flush()
+    })?;
+    writeln!(
+        out,
+        "\nVerified {written} bytes ({physical} including padding)."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_unterminated_oversized_or_control_answers() {
+        for line in ["", "\n", "USB", "USB\r\nextra\0\n", "USB\x1b\n"] {
+            let mut input = line.as_bytes();
+            if line.starts_with("USB\r\n") {
+                assert_eq!(answer(&mut input, &mut Vec::new(), "").unwrap(), "USB");
+            }
+            assert!(answer(&mut input, &mut Vec::new(), "").is_err());
+        }
+        for length in [4095, 4096] {
+            let line = format!("{}\n", "x".repeat(length));
+            assert!(answer(&mut line.as_bytes(), &mut Vec::new(), "").is_err());
+        }
+    }
+}

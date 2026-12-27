@@ -433,11 +433,15 @@ impl WimSplitPart {
         if self.part_number == 0 || self.part_number > self.total_parts {
             return Err(invalid("invalid WIM part number"));
         }
-        if self.part_number == 1 {
-            Ok("install.swm".into())
-        } else {
-            Ok(format!("install{}.swm", self.part_number))
-        }
+        Ok(install_filename(self.part_number))
+    }
+}
+
+fn install_filename(part_number: u16) -> String {
+    if part_number == 1 {
+        "install.swm".into()
+    } else {
+        format!("install{part_number}.swm")
     }
 }
 
@@ -500,7 +504,7 @@ fn plan_split<R: Read + Seek>(
     source: &mut R,
     limit: u64,
     integrity: bool,
-    mut record_references: impl FnMut(u32),
+    mut record_tail: impl FnMut([u8; 24]),
 ) -> io::Result<Vec<WimSplitPart>> {
     let header = parse_header(source)?;
     validate_integrity(source, &header)?;
@@ -534,15 +538,15 @@ fn plan_split<R: Read + Seek>(
         header.boot_index == 0 && boot.stored_size == 0 && boot.original_size == 0;
     let mut metadata = Vec::new();
     let mut files = Vec::new();
-    visit_lookup(source, &header, |lookup_index, resource, references| {
-        record_references(references);
+    visit_lookup(source, &header, |lookup_index, resource, tail| {
+        record_tail(tail);
         let placement = WimResourcePlacement {
             lookup_index,
             resource,
             destination_offset: 0,
         };
         if resource.flags & RESOURCE_METADATA != 0 {
-            if references != 0 && boot.stored_size != 0 && resource == boot {
+            if tail[..4] != [0; 4] && boot.stored_size != 0 && resource == boot {
                 boot_matched = true;
             }
             metadata.push(placement);
@@ -692,7 +696,7 @@ fn layout_part(
 fn visit_lookup<R: Read + Seek>(
     source: &mut R,
     header: &WimHeader,
-    mut visit: impl FnMut(u64, WimResource, u32) -> io::Result<()>,
+    mut visit: impl FnMut(u64, WimResource, [u8; 24]) -> io::Result<()>,
 ) -> io::Result<()> {
     let count = lookup_record_count(header)?;
     let table = header.lookup_table;
@@ -702,11 +706,10 @@ fn visit_lookup<R: Read + Seek>(
     let mut bytes = [0; LOOKUP_RECORD_SIZE];
     for index in 0..count {
         records.read_exact(&mut bytes)?;
-        let references = u32::from_le_bytes(bytes[26..30].try_into().unwrap());
         visit(
             index,
             parse_lookup_resource(&bytes, header, size)?,
-            references,
+            bytes[26..].try_into().unwrap(),
         )?;
     }
     Ok(())

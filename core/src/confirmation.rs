@@ -80,5 +80,11 @@ fn target<'a>(devices: &'a [Device], id: &str) -> Result<&'a Device, Confirmatio
 }
 
 fn displayable(text: &str) -> bool {
-    !text.is_empty() && text.trim() == text && text.chars().all(|c| c.escape_debug().count() == 1)
+    // Leave room for CRLF in the bounded terminal response. Do not require
+    // users to distinguish invisible formatting or visually confusable glyphs.
+    !text.is_empty()
+        && text.len() <= 4094
+        && text.trim() == text
+        && text.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+        && !text.contains(['"', '\\'])
 }

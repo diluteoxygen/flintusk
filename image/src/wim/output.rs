@@ -32,6 +32,15 @@ pub trait WimSink {
 
     fn stage(&mut self, file: &WimFile) -> io::Result<Self::Writer>;
     fn finish(&mut self, file: &WimFile, writer: Self::Writer) -> io::Result<()>;
+    /// Seekable sinks can compare staged metadata to the outgoing bytes.
+    fn finish_serialized(
+        &mut self,
+        file: &WimFile,
+        writer: Self::Writer,
+        _expected: ([u8; HEADER_SIZE], u32),
+    ) -> io::Result<()> {
+        self.finish(file, writer)
+    }
     fn publish(&mut self) -> io::Result<()>;
     fn abandon(&mut self) -> io::Result<()>;
 
@@ -80,9 +89,9 @@ pub fn write_wim_split<R: Read + Seek, S: WimSink>(
             transfer.observer.check()?;
             started = true;
             let mut writer = sink.stage(file)?;
-            plan.write_part(index, source, &mut writer, &mut transfer)?;
+            let metadata = plan.write_part(index, source, &mut writer, &mut transfer)?;
             transfer.observer.check()?;
-            sink.finish(file, writer)?;
+            sink.finish_serialized(file, writer, metadata)?;
         }
         Ok(())
     });
@@ -92,7 +101,7 @@ pub fn write_wim_split<R: Read + Seek, S: WimSink>(
     if let Err(error) = result {
         if started && let Err(cleanup) = sink.abandon() {
             return Err(io::Error::other(format!(
-                "{error}; WIM staging cleanup failed: {cleanup}"
+                "{error}; WIM staging cleanup failed; output state uncertain: {cleanup}"
             )));
         }
         return Err(error);
@@ -105,6 +114,8 @@ pub fn write_wim_split<R: Read + Seek, S: WimSink>(
 pub(crate) struct PreparedSplit {
     header: WimHeader,
     parts: Vec<WimSplitPart>,
+    // Reference counts and digests are not part of the placement descriptor.
+    lookup_tails: Vec<[u8; 24]>,
     pub(crate) manifest: WimManifest,
 }
 
@@ -129,14 +140,15 @@ impl PreparedSplit {
         }
         validate_settings(&header)?;
         let length = source.seek(SeekFrom::End(0))?;
-        let mut referenced = Vec::new();
-        let parts = plan_split(source, limit, false, |count| referenced.push(count != 0))?;
+        let mut lookup_tails = Vec::new();
+        let parts = plan_split(source, limit, false, |tail| lookup_tails.push(tail))?;
         header.guid = guid;
-        let manifest = validate(&header, &parts, &referenced, length, limit)?;
+        let manifest = validate(&header, &parts, &lookup_tails, length, limit)?;
         validate_chunk_tables(source, &header, &parts)?;
         Ok(Self {
             header,
             parts,
+            lookup_tails,
             manifest,
         })
     }
@@ -147,7 +159,7 @@ impl PreparedSplit {
         source: &mut R,
         writer: &mut impl Write,
         transfer: &mut Transfer<'_>,
-    ) -> io::Result<()> {
+    ) -> io::Result<([u8; HEADER_SIZE], u32)> {
         let part = self
             .parts
             .get(index)
@@ -159,7 +171,8 @@ impl PreparedSplit {
             }
             Ok(())
         };
-        transfer.send(writer, &encode_header(&self.header, part)?)?;
+        let header = encode_header(&self.header, part)?;
+        transfer.send(writer, &header)?;
         boundary(transfer.bytes, HEADER_SIZE as u64)?;
         part.visit_resource_bytes(source, |_, data| transfer.send(writer, data))?;
         let lookup = part.lookup_table;
@@ -169,7 +182,13 @@ impl PreparedSplit {
             lookup.offset
         };
         boundary(transfer.bytes, at)?;
+        let mut lookup_crc = crc32fast::Hasher::new();
         part.visit_lookup_records(source, |placement, record| {
+            if record[26..] != self.lookup_tails[placement.lookup_index as usize] {
+                return Err(invalid(
+                    "WIM lookup references or digest changed during split",
+                ));
+            }
             let mut bytes = *record;
             let relocated = WimResource {
                 offset: placement.destination_offset,
@@ -177,12 +196,14 @@ impl PreparedSplit {
             };
             descriptor(&mut bytes[..24], relocated)?;
             bytes[24..26].copy_from_slice(&part.part_number.to_le_bytes());
+            lookup_crc.update(&bytes);
             transfer.send(writer, &bytes)
         })?;
         boundary(transfer.bytes, at + lookup.stored_size)?;
         part.visit_xml_bytes(source, |data| transfer.send(writer, data))?;
         boundary(transfer.bytes, part.size_bytes)?;
-        transfer.flush(writer)
+        transfer.flush(writer)?;
+        Ok((header, lookup_crc.finalize()))
     }
 }
 
@@ -299,7 +320,7 @@ fn validate_chunk_tables<R: Read + Seek>(
 fn validate(
     header: &WimHeader,
     parts: &[WimSplitPart],
-    referenced: &[bool],
+    lookup_tails: &[[u8; 24]],
     length: u64,
     limit: u64,
 ) -> io::Result<WimManifest> {
@@ -307,7 +328,7 @@ fn validate(
     if count > super::MAX_SPLIT_PLACEMENTS || parts.is_empty() || parts.len() > u16::MAX as usize {
         return Err(invalid("WIM output exceeds placement or part limits"));
     }
-    if referenced.len() as u64 != count {
+    if lookup_tails.len() as u64 != count {
         return Err(invalid("inconsistent WIM reference counts"));
     }
     let mut seen = vec![false; count as usize];
@@ -369,7 +390,7 @@ fn validate(
                 }
                 // Deleted images can leave metadata in the lookup table. Preserve
                 // those records without assigning them an image number.
-                if !referenced[placement.lookup_index as usize] {
+                if lookup_tails[placement.lookup_index as usize][..4] == [0; 4] {
                     continue;
                 }
                 metadata += 1;
@@ -475,9 +496,10 @@ mod tests {
         let mut input = Cursor::new(bytes);
         let header = read_wim_header(&mut input).unwrap();
         let plan = plan_wim_split(&mut input, 500).unwrap();
-        validate(&header, &plan, &[false; 2], 312, 500).unwrap();
+        let tails = [[0; 24]; 2];
+        validate(&header, &plan, &tails, 312, 500).unwrap();
         let integrity = plan_wim_split_with_integrity(&mut input, 500).unwrap();
-        assert!(validate(&header, &integrity, &[false; 2], 312, 500).is_err());
+        assert!(validate(&header, &integrity, &tails, 312, 500).is_err());
         for mutation in 0..7 {
             let mut bad = plan.clone();
             let part = &mut bad[0];
@@ -490,7 +512,7 @@ mod tests {
                 5 => part.flags = HEADER_FLAG_SPANNED,
                 _ => part.size_bytes += 1,
             }
-            assert!(validate(&header, &bad, &[false; 2], 312, 500).is_err());
+            assert!(validate(&header, &bad, &tails, 312, 500).is_err());
         }
     }
 }

@@ -1,8 +1,8 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use flintusk_core::Device;
 use flintusk_image::RawImage;
-#[cfg(target_os = "linux")]
-use flintusk_platform::{DeviceEnumerator, LinuxDevices};
+#[cfg(any(target_os = "linux", windows))]
+use flintusk_platform::{DeviceEnumerator, HostDevices, WRITE_BLOCKER};
 use std::{
     env,
     io::{self, Write},
@@ -10,13 +10,32 @@ use std::{
     process::ExitCode,
 };
 
+#[cfg(any(target_os = "linux", windows))]
+mod flash;
 mod media;
 
-#[cfg(target_os = "linux")]
+fn usage() -> String {
+    let text = media::usage();
+    #[cfg(any(target_os = "linux", windows))]
+    let text = {
+        let mut text = text + "flintusk flash <raw-image> <device-id> (destructive, interactive)\n";
+        if let Some(reason) = WRITE_BLOCKER {
+            text.push_str(reason);
+            text.push('\n');
+        }
+        text
+    };
+    text
+}
+
+#[cfg(any(target_os = "linux", windows))]
 fn device_line(device: &Device) -> String {
     let status = match device.refusal() {
         Some(reason) => format!("refused: {reason}"),
-        None => "eligible".into(),
+        None => match WRITE_BLOCKER {
+            Some(reason) => format!("refused: {reason}"),
+            None => "eligible".into(),
+        },
     };
     format!(
         "{}\t{} bytes\t{:?}\t{status}",
@@ -32,9 +51,9 @@ fn main() -> ExitCode {
         [flag] if flag == "--version" => {
             writeln!(io::stdout(), "flintusk {}", env!("CARGO_PKG_VERSION"))
         }
-        [flag] if flag == "--help" => write!(io::stdout(), "{}", media::usage()),
-        #[cfg(target_os = "linux")]
-        [command] if command == "list" => match LinuxDevices.enumerate() {
+        [flag] if flag == "--help" => write!(io::stdout(), "{}", usage()),
+        #[cfg(any(target_os = "linux", windows))]
+        [command] if command == "list" => match HostDevices.enumerate() {
             Ok(devices) => {
                 let mut out = io::stdout().lock();
                 devices
@@ -46,6 +65,8 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        #[cfg(any(target_os = "linux", windows))]
+        [command, path, id] if command == "flash" => flash::run(Path::new(path), id),
         [command, path] if command == "size" => match RawImage::inspect(Path::new(path)) {
             Ok(image) => writeln!(io::stdout(), "{}", image.size_bytes),
             Err(error) => {
@@ -55,7 +76,7 @@ fn main() -> ExitCode {
         },
         _ => {
             let Some(command) = media::parse(&args) else {
-                let _ = write!(io::stderr(), "{}", media::usage());
+                let _ = write!(io::stderr(), "{}", usage());
                 return ExitCode::from(2);
             };
             command.run()
@@ -68,7 +89,7 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
     use super::*;
 
@@ -85,7 +106,10 @@ mod tests {
         };
         assert_eq!(
             device_line(&device),
-            "/dev/sdb\t4096 bytes\t\"USB\\n\\u{1b}[31m\"\teligible"
+            format!(
+                "/dev/sdb\t4096 bytes\t\"USB\\n\\u{{1b}}[31m\"\trefused: {}",
+                WRITE_BLOCKER.unwrap()
+            )
         );
         let refused = |disk: &Device, reason: &str| {
             assert!(device_line(disk).ends_with(&format!("\trefused: {reason}")));

@@ -11,6 +11,8 @@ the maintainer's eventual release build is executable, not the source files.
 | `LICENSE-MIT` | `usr/share/doc/flintusk/LICENSE-MIT` | 0644 | MIT terms |
 | `LICENSE-APACHE` | `usr/share/doc/flintusk/LICENSE-APACHE` | 0644 | Apache terms |
 | `docs/media-checklist.md` | `usr/share/doc/flintusk/docs/media-checklist.md` | 0644 | Manual acceptance |
+| `docs/windows-media.md` | `usr/share/doc/flintusk/docs/windows-media.md` | Windows media guide |
+| `docs/benchmarks.md` | `usr/share/doc/flintusk/docs/benchmarks.md` | Performance results |
 | `docs/linux-package.md` | `usr/share/doc/flintusk/docs/linux-package.md` | 0644 | Package contents |
 
 Do not install a service, privileged helper, policy override, device rule,

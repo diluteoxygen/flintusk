@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -16,9 +17,13 @@ struct Target {
     read_limit: usize,
     read_sizes: Vec<usize>,
     write_limit: usize,
+    interrupt_write: bool,
+    disconnect_at: Option<u64>,
+    cancel_after_io: Option<(Phase, Arc<AtomicBool>)>,
     synced: Cell<bool>,
     fail_sync: bool,
     fail_rewind: bool,
+    wrong_offset: bool,
     truncate_after_sync: Option<u64>,
     corrupt_read_at: Option<usize>,
 }
@@ -41,9 +46,13 @@ impl Target {
             read_limit: usize::MAX,
             read_sizes: Vec::new(),
             write_limit: usize::MAX,
+            interrupt_write: false,
+            disconnect_at: None,
+            cancel_after_io: None,
             synced: Cell::new(false),
             fail_sync: false,
             fail_rewind: false,
+            wrong_offset: false,
             truncate_after_sync: None,
             corrupt_read_at: None,
         }
@@ -70,6 +79,9 @@ impl Read for Target {
         let limit = buf.len().min(self.read_limit);
         let count = self.file.read(&mut buf[..limit])?;
         self.read_sizes.push(count);
+        if let Some((Phase::Verifying, cancel)) = &self.cancel_after_io {
+            cancel.store(true, Ordering::Relaxed);
+        }
         if let Some(index) = self.corrupt_read_at.filter(|&index| index < count) {
             buf[index] ^= 1;
         }
@@ -82,7 +94,17 @@ impl Write for Target {
         self.io_calls.set(self.io_calls.get() + 1);
         self.check_buffer(buf);
         self.synced.set(false);
-        self.file.write(&buf[..buf.len().min(self.write_limit)])
+        if std::mem::take(&mut self.interrupt_write) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if self.disconnect_at == Some(self.file.stream_position()?) {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "disconnected"));
+        }
+        let count = self.file.write(&buf[..buf.len().min(self.write_limit)])?;
+        if let Some((Phase::Writing, cancel)) = &self.cancel_after_io {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        Ok(count)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -96,6 +118,9 @@ impl Seek for Target {
         self.io_calls.set(self.io_calls.get() + 1);
         if self.fail_rewind && self.synced.get() && pos == SeekFrom::Start(0) {
             return Err(io::Error::other("rewind failed"));
+        }
+        if self.wrong_offset {
+            return self.file.seek(SeekFrom::Start(1));
         }
         self.file.seek(pos)
     }
@@ -131,7 +156,207 @@ fn retries_short_writes_and_rejects_zero_writes() {
     target.file.read_exact(&mut data).unwrap();
     assert_eq!(&data, b"abcdefgh");
     target.write_limit = 0;
-    assert!(target.copy(b"x", Options::default()).is_err());
+    let error = target.copy(b"x", Options::default()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+}
+
+#[test]
+fn refuses_wrong_seek_position_and_padding_overflow_before_writing() {
+    let mut target = Target::new(u64::MAX);
+    let options = Options {
+        expected_bytes: Some(u64::MAX),
+        alignment: 512,
+        ..Options::default()
+    };
+    let error = target.copy(b"x", options).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(target.io_calls.get(), 0);
+
+    target.wrong_offset = true;
+    let error = target.copy(b"x", Options::default()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(target.file.metadata().unwrap().len(), 0);
+    assert!(!target.synced.get());
+}
+
+#[test]
+fn truncated_final_buffer_is_never_padded_and_written() {
+    let mut target = Target::new(512);
+    target.file.write_all(&[0xa5; 512]).unwrap();
+    let options = Options {
+        expected_bytes: Some(2),
+        alignment: 512,
+        ..Options::default()
+    };
+    let error = target.copy(b"x", options).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    target.file.rewind().unwrap();
+    let mut output = [0; 512];
+    target.file.read_exact(&mut output).unwrap();
+    assert_eq!(output, [0xa5; 512]);
+}
+
+#[test]
+fn disconnect_after_short_write_preserves_error_and_skips_sync() {
+    // The producer must wait for the first buffer before it can read again.
+    let size = 4 * 1024 * 1024 + 512;
+    let mut target = Target::new(size);
+    target.write_limit = 512;
+    target.disconnect_at = Some(512);
+    let options = Options {
+        queue_depth: 1,
+        alignment: 512,
+        expected_bytes: Some(size),
+    };
+    let error = write_image(
+        io::repeat(0x55).take(size),
+        &mut target,
+        options,
+        &AtomicBool::new(false),
+        |_| panic!("incomplete chunk"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    assert_eq!(target.file.metadata().unwrap().len(), 512);
+    assert!(!target.synced.get());
+    assert!(target.read_sizes.is_empty());
+    target.disconnect_at = None;
+    assert_verified_retry(&mut target, &[0x55; 1024]);
+}
+
+#[test]
+fn cancellation_stops_partial_and_final_io_before_progress_or_retry() {
+    for phase in [Phase::Writing, Phase::Verifying] {
+        for limit in [512, 1024] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut target = Target::new(1024);
+            target.write_limit = limit;
+            target.read_limit = limit;
+            target.cancel_after_io = Some((phase, cancel.clone()));
+            let options = Options {
+                alignment: 512,
+                queue_depth: 1,
+                expected_bytes: Some(1024),
+            };
+            let error = write_image(&[1; 1024][..], &mut target, options, &cancel, |event| {
+                assert_ne!(event.phase, phase);
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            if phase == Phase::Writing {
+                assert_eq!(target.file.metadata().unwrap().len(), limit as u64);
+                assert!(!target.synced.get());
+                assert!(target.read_sizes.is_empty());
+            } else {
+                assert!(target.synced.get());
+                assert_eq!(target.read_sizes, [limit]);
+            }
+        }
+    }
+}
+
+#[test]
+fn worker_panic_is_a_transfer_error_and_retry_uses_fresh_queues() {
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("simulated reader failure");
+        }
+    }
+
+    let mut target = Target::new(512);
+    let error = write_image(
+        Broken,
+        &mut target,
+        Options::default(),
+        &AtomicBool::new(false),
+        |_| panic!("unexpected progress"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(target.file.metadata().unwrap().len(), 0);
+    assert_verified_retry(&mut target, b"ok");
+}
+
+#[test]
+fn invalid_read_count_and_persistent_interruption_fail_before_writing() {
+    struct Source {
+        interrupted: bool,
+        attempts: usize,
+    }
+
+    impl Read for Source {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.attempts += 1;
+            if !self.interrupted {
+                return Ok(buf.len() + 1);
+            }
+            if self.attempts > 1000 {
+                return Err(io::Error::other("unbounded retries"));
+            }
+            Err(io::ErrorKind::Interrupted.into())
+        }
+    }
+
+    for (interrupted, kind) in [
+        (true, io::ErrorKind::Interrupted),
+        (false, io::ErrorKind::InvalidData),
+    ] {
+        let mut target = Target::new(512);
+        let error = write_image(
+            Source {
+                interrupted,
+                attempts: 0,
+            },
+            &mut target,
+            Options::default(),
+            &AtomicBool::new(false),
+            |_| panic!("unexpected progress"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), kind);
+        assert_eq!(target.file.metadata().unwrap().len(), 0);
+        assert!(!target.synced.get());
+    }
+}
+
+#[test]
+fn shared_512e_fixture_has_identical_bytes_and_phases_after_interruption() {
+    let mut image = [0x5a; 4096];
+    for len in [4096, 3584] {
+        image[len..].fill(0);
+        let options = Options {
+            alignment: 4096,
+            expected_bytes: Some(len as u64),
+            queue_depth: 1,
+        };
+        for interrupted in [false, true] {
+            let mut target = Target::new(4096);
+            target.alignment = 4096;
+            target.interrupt_write = interrupted;
+            let mut phases = Vec::new();
+            let count = write_image(
+                &image[..len],
+                &mut target,
+                options,
+                &AtomicBool::new(false),
+                |event| {
+                    phases.push(event.phase);
+                    assert_eq!(event.bytes, len as u64);
+                    assert_eq!(event.total, Some(len as u64));
+                },
+            )
+            .unwrap();
+            assert_eq!(count, len as u64);
+            assert_eq!(phases, [Phase::Writing, Phase::Verifying]);
+            assert!(target.synced.get());
+            assert_eq!(target.read_sizes, [4096]);
+            target.file.rewind().unwrap();
+            let mut output = [0; 4096];
+            target.file.read_exact(&mut output).unwrap();
+            assert_eq!(output, image);
+        }
+    }
 }
 
 #[test]

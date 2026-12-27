@@ -19,9 +19,8 @@ pub enum IsoLayout {
 
 /// Detect an ISO image's layout from its volume descriptors and partition metadata.
 ///
-/// A populated protective MBR entry requires a primary GPT header and partition
-/// array with valid checksums and in-image bounds. GPT validation is limited to
-/// primary metadata integrity and geometry.
+/// A protective MBR requires matching primary and backup GPT structures,
+/// checksums and non-overlapping partitions inside the usable range.
 /// The first 64 volume descriptors must include the terminator.
 /// Malformed ISO or partition metadata returns an invalid-data error.
 ///
@@ -54,6 +53,7 @@ fn detect_layout<R: Read + Seek>(source: &mut R) -> io::Result<IsoLayout> {
         return Ok(IsoLayout::Plain);
     }
     let mut hybrid = false;
+    let mut protective = false;
     for entry in mbr[446..510].chunks_exact(16) {
         if entry.iter().all(|&byte| byte == 0) {
             continue;
@@ -63,16 +63,19 @@ fn detect_layout<R: Read + Seek>(source: &mut R) -> io::Result<IsoLayout> {
         if !matches!(entry[0], 0 | 0x80) || entry[4] == 0 || count == 0 {
             return Err(invalid("invalid MBR partition entry"));
         }
-        if start + count > size / 512 {
+        if !size.is_multiple_of(512) || start + count > size / 512 {
             return Err(invalid("MBR partition exceeds image size"));
         }
         if entry[4] == 0xee {
-            if start != 1 {
+            if protective || start != 1 || count != (size / 512 - 1).min(u64::from(u32::MAX)) {
                 return Err(invalid("invalid protective MBR partition"));
             }
-            validate_gpt(source, size)?;
+            protective = true;
         }
         hybrid = true;
+    }
+    if protective {
+        validate_gpt(source, size)?;
     }
     Ok(if hybrid {
         IsoLayout::Hybrid
@@ -99,7 +102,10 @@ fn primary_descriptor<R: Read + Seek>(
         }
         match descriptor[0] {
             1 => {
-                primary.get_or_insert(descriptor);
+                if primary.as_ref().is_some_and(|first| first != &descriptor) {
+                    return Err(invalid("conflicting ISO primary volume descriptors"));
+                }
+                primary = Some(descriptor);
             }
             0 | 2 | 3 => (),
             255 => return primary.ok_or_else(|| invalid("invalid ISO volume descriptor type")),
@@ -166,14 +172,18 @@ pub fn find_windows_boot_wim<R: Read + Seek>(source: &mut R) -> io::Result<Optio
 // single-extent path lookup rejects a fragmented sibling in this directory.
 pub(crate) fn boot_with_install<R: Read + Seek>(source: &mut R) -> io::Result<IsoEntry> {
     let (volume, root) = parse_volume(source)?;
-    let sources = unique_entry(parse_directory(source, &root, volume)?, |e| {
-        e.name == "SOURCES"
-    })?
-    .ok_or_else(|| invalid("missing SOURCES directory"))?;
+    let sources = unique_entry(parse_directory(source, &root, volume)?, "SOURCES", false)?
+        .ok_or_else(|| invalid("missing SOURCES directory"))?;
     let mut boot = None;
     for (entry, flags) in parse_directory_records(source, &sources, volume, true)? {
-        if matches!(entry.name.as_str(), "BOOT.WIM" | "BOOT.WIM;1") {
-            if flags & 0x80 != 0 || entry.is_dir || entry.size_bytes == 0 || boot.is_some() {
+        let name = entry.name.strip_suffix(";1").unwrap_or(&entry.name);
+        if name.eq_ignore_ascii_case("BOOT.WIM") {
+            if name != "BOOT.WIM"
+                || flags & 0x80 != 0
+                || entry.is_dir
+                || entry.size_bytes == 0
+                || boot.is_some()
+            {
                 return Err(invalid("invalid or ambiguous ISO BOOT.WIM"));
             }
             boot = Some(entry);
@@ -291,10 +301,11 @@ pub fn find_windows_install_wim_extents<R: Read + Seek>(
     let position = source.stream_position()?;
     let result = (|| {
         let (volume_size, root) = parse_volume(source)?;
-        let Some(directory) =
-            unique_entry(parse_directory(source, &root, volume_size)?, |entry| {
-                entry.name == "SOURCES"
-            })?
+        let Some(directory) = unique_entry(
+            parse_directory(source, &root, volume_size)?,
+            "SOURCES",
+            false,
+        )?
         else {
             return Ok(None);
         };
@@ -333,6 +344,7 @@ fn install_wim_extents(
     let mut extents: Vec<IsoEntry> = Vec::new();
     let mut size_bytes = 0u64;
     let mut pending_flags = None;
+    let mut shadow = false;
     for (entry, flags) in records {
         let continued = flags & 0x80 != 0;
         let matches = matches!(entry.name.as_str(), "INSTALL.WIM" | "INSTALL.WIM;1");
@@ -347,6 +359,8 @@ fn install_wim_extents(
             if continued {
                 return Err(invalid("unsupported ISO directory record"));
             }
+            let name = entry.name.strip_suffix(";1").unwrap_or(&entry.name);
+            shadow |= name.eq_ignore_ascii_case("INSTALL.WIM");
             continue;
         } else if !extents.is_empty() {
             return Err(invalid("ambiguous ISO path component"));
@@ -368,6 +382,9 @@ fn install_wim_extents(
     }
     if extents.is_empty() {
         return Ok(None);
+    }
+    if shadow {
+        return Err(invalid("ambiguous ISO installation path"));
     }
     let mut by_offset: Vec<_> = extents.iter().collect();
     by_offset.sort_unstable_by_key(|entry| entry.offset_bytes);
@@ -393,15 +410,13 @@ fn find_iso_path<R: Read + Seek>(
         let (volume_size, mut directory) = parse_volume(source)?;
         for &name in directories {
             let entries = parse_directory(source, &directory, volume_size)?;
-            let Some(entry) = unique_entry(entries, |entry| entry.name == name)? else {
+            let Some(entry) = unique_entry(entries, name, false)? else {
                 return Ok(None);
             };
             directory = entry;
         }
         let entries = parse_directory(source, &directory, volume_size)?;
-        let entry = unique_entry(entries, |entry| {
-            entry.name == filename || entry.name.strip_suffix(";1") == Some(filename)
-        })?;
+        let entry = unique_entry(entries, filename, true)?;
         if entry.as_ref().is_some_and(|entry| entry.is_dir) {
             return Err(invalid("expected an ISO file"));
         }
@@ -413,14 +428,28 @@ fn find_iso_path<R: Read + Seek>(
 
 fn unique_entry(
     entries: Vec<IsoEntry>,
-    matches: impl Fn(&IsoEntry) -> bool,
+    wanted: &str,
+    versioned: bool,
 ) -> io::Result<Option<IsoEntry>> {
-    let mut matching = entries.into_iter().filter(matches);
-    let entry = matching.next();
-    if matching.next().is_some() {
+    let mut selected = None;
+    let mut shadow = false;
+    for entry in entries {
+        let mut name = entry.name.as_str();
+        if versioned {
+            name = name.strip_suffix(";1").unwrap_or(name);
+        }
+        if name == wanted {
+            if selected.replace(entry).is_some() {
+                return Err(invalid("ambiguous ISO path component"));
+            }
+        } else if name.eq_ignore_ascii_case(wanted) {
+            shadow = true;
+        }
+    }
+    if shadow && selected.is_some() {
         return Err(invalid("ambiguous ISO path component"));
     }
-    Ok(entry)
+    Ok(selected)
 }
 
 /// Read up to `buffer.len()` bytes from a file entry in the same primary ISO volume.
@@ -750,30 +779,64 @@ fn validate_gpt<R: Read + Seek>(source: &mut R, size: u64) -> io::Result<()> {
     if count == 0
         || entry_size < 128
         || !entry_size.is_power_of_two()
+        || table_bytes > 16 << 20
+        || header[56..72] == [0; 16]
         || table < 2
         || table
             .checked_add(table_sectors)
             .is_none_or(|end| end > first)
         || first > last
         || last >= backup
-        || backup >= sectors
+        || backup != sectors - 1
         || backup - last <= table_sectors
     {
         return Err(invalid("invalid GPT partition array bounds"));
     }
 
-    source.seek(SeekFrom::Start(table * 512))?;
-    let mut remaining = table_bytes;
-    let mut buffer = [0; 8192];
-    let mut checksum = crc32fast::Hasher::new();
-    while remaining != 0 {
-        let len = remaining.min(buffer.len() as u64) as usize;
-        source.read_exact(&mut buffer[..len])?;
-        checksum.update(&buffer[..len]);
-        remaining -= len as u64;
+    let backup_table = backup - table_sectors;
+    header[24..32].copy_from_slice(&backup.to_le_bytes());
+    header[32..40].copy_from_slice(&1u64.to_le_bytes());
+    header[72..80].copy_from_slice(&backup_table.to_le_bytes());
+    let crc = crc32fast::hash(&header[..header_size]);
+    header[16..20].copy_from_slice(&crc.to_le_bytes());
+    source.seek(SeekFrom::Start(backup * 512))?;
+    let mut mirror = [0; 512];
+    source.read_exact(&mut mirror)?;
+    if header[..header_size] != mirror[..header_size] {
+        return Err(invalid("inconsistent GPT backup header"));
     }
-    if checksum.finalize() != table_crc {
+
+    source.seek(SeekFrom::Start(table * 512))?;
+    let mut entries = vec![0; table_bytes as usize];
+    source.read_exact(&mut entries)?;
+    if crc32fast::hash(&entries) != table_crc {
         return Err(invalid("invalid GPT partition array checksum"));
+    }
+    source.seek(SeekFrom::Start(backup_table * 512))?;
+    let mut buffer = [0; 8192];
+    for chunk in entries.chunks(buffer.len()) {
+        source.read_exact(&mut buffer[..chunk.len()])?;
+        if &buffer[..chunk.len()] != chunk {
+            return Err(invalid("inconsistent GPT backup array"));
+        }
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut ranges = Vec::new();
+    for entry in entries.chunks_exact(entry_size as usize) {
+        if entry[..16] == [0; 16] {
+            continue;
+        }
+        let start = u64::from_le_bytes(entry[32..40].try_into().unwrap());
+        let end = u64::from_le_bytes(entry[40..48].try_into().unwrap());
+        let id = &entry[16..32];
+        if start < first || end > last || start > end || id == [0; 16] || !ids.insert(id) {
+            return Err(invalid("invalid GPT partition bounds or identity"));
+        }
+        ranges.push((start, end));
+    }
+    ranges.sort_unstable();
+    if ranges.is_empty() || ranges.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
+        return Err(invalid("empty or overlapping GPT partitions"));
     }
     Ok(())
 }
