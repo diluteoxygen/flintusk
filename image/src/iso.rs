@@ -577,7 +577,7 @@ fn parse_volume<R: Read + Seek>(source: &mut R) -> io::Result<(u64, IsoEntry)> {
         return Err(invalid("ISO volume exceeds image size"));
     }
     let root = &primary[156..190];
-    if root[0] != 34 || root[1] != 0 || root[32] != 1 || root[33] != 0 {
+    if root[0] != 34 || root[32] != 1 || root[33] != 0 {
         return Err(invalid("invalid ISO root record"));
     }
     let root = parse_record(root, volume_size, false)?;

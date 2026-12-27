@@ -249,16 +249,26 @@ mod tests {
     }
 
     #[test]
-    fn primary_root_rejects_extended_attributes() {
+    fn only_tree_rejects_primary_root_extended_attributes() {
+        use crate::iso::read_iso_root;
+
         let mut image = iso(b"install", false);
-        let root = &mut image[16 * 2048 + 156..][..34];
-        root[1] = 1;
-        root[2..6].copy_from_slice(&17u32.to_le_bytes());
-        root[6..10].copy_from_slice(&17u32.to_be_bytes());
+        // Move SOURCES out of block 19 before shifting the root past its attributes.
+        image.copy_within(19 * 2048..20 * 2048, 25 * 2048);
+        image[18 * 2048..20 * 2048].fill(0);
+        add(&mut image, 18, b"SOURCES", 25, 2048, 2);
+        add(&mut image, 18, b"EFI", 20, 2048, 2);
+        let expected = read_iso_root(&mut Cursor::new(&image)).unwrap();
+
+        image.copy_within(18 * 2048..19 * 2048, 19 * 2048);
+        image[18 * 2048..19 * 2048].fill(0);
+        image[16 * 2048 + 157] = 1;
 
         let mut source = Cursor::new(image);
         source.set_position(73);
-        let error = crate::iso::read_iso_root(&mut source).unwrap_err();
+        assert_eq!(read_iso_root(&mut source).unwrap(), expected);
+        assert_eq!(source.position(), 73);
+        let error = read_iso_tree(&mut source).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert_eq!(source.position(), 73);
     }
