@@ -234,11 +234,12 @@ impl WimSink for WimDirectory {
             let part = &self.pending[index];
             part.check_ready(&part.staging, observer)?;
             if index == 0 {
-                // First-part lookup callbacks can change a sibling in place.
-                // Recheck contents and ownership without further callbacks.
+                // Lookup callbacks can change a sibling or the first header
+                // after it was read. Recheck the set without further callbacks.
                 for sibling in &self.pending[1..] {
                     sibling.check_ready(&sibling.final_path, &())?;
                 }
+                part.check_ready(&part.staging, &())?;
             }
             let part = &mut self.pending[index];
             fs::hard_link(&part.staging, &part.final_path)?;

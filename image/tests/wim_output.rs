@@ -635,7 +635,7 @@ fn same_length_staged_part_corruption_prevents_publication() {
     }
 }
 
-fn mutate_checked_sibling(mutate: impl Fn(&std::path::Path)) -> io::Error {
+fn mutate_during_first_lookup(mutate: impl Fn(&std::path::Path)) -> io::Error {
     struct MutateLate<F> {
         sibling: std::path::PathBuf,
         mutate: F,
@@ -649,7 +649,7 @@ fn mutate_checked_sibling(mutate: impl Fn(&std::path::Path)) -> io::Error {
                 // its own lookup poll after the sibling passed validation.
                 self.polls.set(self.polls.get() + 1);
                 if self.polls.get() == 3 {
-                    (self.mutate)(&self.sibling);
+                    (self.mutate)(self.sibling.parent().unwrap());
                 }
             }
             false
@@ -679,17 +679,36 @@ fn mutate_checked_sibling(mutate: impl Fn(&std::path::Path)) -> io::Error {
 fn moving_a_checked_sibling_during_first_part_validation_blocks_publication() {
     let temp = tempfile::tempdir().unwrap();
     let moved = temp.path().join("outside.swm");
-    let error = mutate_checked_sibling(|sibling| fs::rename(sibling, &moved).unwrap());
+    let error = mutate_during_first_lookup(|dir| {
+        fs::rename(dir.join("install2.swm"), &moved).unwrap();
+    });
     assert!(error.to_string().contains("uncertain"));
     assert_eq!(fs::metadata(&moved).unwrap().len(), 286);
 }
 
 #[test]
 fn overwriting_a_checked_sibling_during_first_part_validation_blocks_publication() {
-    let error = mutate_checked_sibling(|sibling| {
-        let mut file = fs::OpenOptions::new().write(true).open(sibling).unwrap();
+    let error = mutate_during_first_lookup(|dir| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("install2.swm"))
+            .unwrap();
         file.write_all(b"BROKEN!!").unwrap();
         assert_eq!(file.metadata().unwrap().len(), 286);
+    });
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+}
+
+#[test]
+fn overwriting_first_header_during_its_lookup_blocks_publication() {
+    let error = mutate_during_first_lookup(|dir| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("install.swm.partial"))
+            .unwrap();
+        let length = file.metadata().unwrap().len();
+        file.write_all(b"BROKEN!!").unwrap();
+        assert_eq!(file.metadata().unwrap().len(), length);
     });
     assert_eq!(error.kind(), ErrorKind::InvalidData);
 }
