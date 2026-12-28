@@ -46,6 +46,19 @@ fn device_line(device: &Device) -> String {
     )
 }
 
+fn source_error(path: &Path, error: io::Error) -> ExitCode {
+    let mut name = String::new();
+    for ch in path.to_string_lossy().chars() {
+        if ch.is_control() {
+            name.extend(ch.escape_debug());
+        } else {
+            name.push(ch);
+        }
+    }
+    let _ = writeln!(io::stderr(), "{name}: {error}");
+    ExitCode::FAILURE
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let result = match args.as_slice() {
@@ -68,21 +81,16 @@ fn main() -> ExitCode {
         },
         #[cfg(any(target_os = "linux", windows))]
         [command, path, id] if command == "flash" => flash::run(Path::new(path), id),
-        [command, path] if command == "mode" => mode::run(Path::new(path)),
+        [command, path] if command == "mode" => {
+            let path = Path::new(path);
+            match mode::classify(path) {
+                Ok(mode) => writeln!(io::stdout(), "{mode}"),
+                Err(error) => return source_error(path, error),
+            }
+        }
         [command, path] if command == "size" => match RawImage::inspect(Path::new(path)) {
             Ok(image) => writeln!(io::stdout(), "{}", image.size_bytes),
-            Err(error) => {
-                let mut name = String::new();
-                for ch in path.to_string_lossy().chars() {
-                    if ch.is_control() {
-                        name.extend(ch.escape_debug());
-                    } else {
-                        name.push(ch);
-                    }
-                }
-                let _ = writeln!(io::stderr(), "{name}: {error}");
-                return ExitCode::FAILURE;
-            }
+            Err(error) => return source_error(Path::new(path), error),
         },
         _ => {
             let Some(command) = media::parse(&args) else {
