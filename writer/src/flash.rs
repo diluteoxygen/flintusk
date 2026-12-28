@@ -5,7 +5,7 @@ use crate::{Options, Progress};
 use flintusk_core::{Confirmation, Device};
 use flintusk_image::{
     IsoLayout, MediaPhase, MediaProgress, RawImage, detect_iso, inspect_media_image,
-    open_flash_source, read_iso_root,
+    open_flash_source, validate_iso_volume,
 };
 use flintusk_platform::{HostDevices, HostTarget, RawDevice, WRITE_BLOCKER};
 use std::fs::{self, File, Metadata};
@@ -143,7 +143,7 @@ fn layout(file: &mut File, path: &Path, bytes: u64) -> io::Result<bool> {
     let hybrid = match (extension.as_str(), detect_iso(file)?) {
         ("img" | "raw", IsoLayout::NotIso) if header[510..512] == [0x55, 0xaa] => false,
         ("img" | "raw" | "iso", IsoLayout::Hybrid) => {
-            read_iso_root(file)?;
+            validate_iso_volume(file)?;
             true
         }
         _ => return Err(invalid("expected a partitioned raw image or a hybrid ISO")),
