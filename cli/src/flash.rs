@@ -1,4 +1,5 @@
 use super::device_line;
+use flintusk_writer::Progress;
 use flintusk_writer::flash::Prepared;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
@@ -74,6 +75,18 @@ fn write_warning(out: &mut impl Write, source: u64, target: u64) -> io::Result<(
     writeln!(out)
 }
 
+fn write_progress(out: &mut impl Write, p: Progress) -> io::Result<()> {
+    write!(out, "\r{:?}: {}", p.phase, p.bytes)?;
+    if let Some(total) = p.total {
+        write!(out, "/{total}")?;
+    }
+    write!(out, " bytes")?;
+    if let Some(eta) = p.eta {
+        write!(out, " ETA {}s", eta.as_secs())?;
+    }
+    out.flush()
+}
+
 pub fn run(path: &Path, id: &OsStr) -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut out = io::stderr().lock();
@@ -98,13 +111,7 @@ pub fn run(path: &Path, id: &OsStr) -> io::Result<()> {
         "Type the exact target label without quotes",
     )?;
     listen()?;
-    let written = prepared.execute(&size, &label, &CANCEL, |p| {
-        write!(out, "\r{:?}: {}/{bytes} bytes", p.phase, p.bytes)?;
-        if let Some(eta) = p.eta {
-            write!(out, " ETA {}s", eta.as_secs())?;
-        }
-        out.flush()
-    })?;
+    let written = prepared.execute(&size, &label, &CANCEL, |p| write_progress(&mut out, p))?;
     writeln!(
         out,
         "\nVerified {written} bytes ({physical} including padding)."
@@ -114,6 +121,62 @@ pub fn run(path: &Path, id: &OsStr) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flintusk_writer::Phase;
+    use std::time::Duration;
+
+    #[test]
+    fn writing_reports_full_transfer_with_eta() {
+        let mut out = Vec::new();
+        let progress = Progress {
+            phase: Phase::Writing,
+            bytes: 40_960,
+            total: Some(4_198_400),
+            eta: Some(Duration::from_secs(12)),
+        };
+        write_progress(&mut out, progress).unwrap();
+        assert_eq!(out, b"\rWriting: 40960/4198400 bytes ETA 12s");
+    }
+
+    #[test]
+    fn verification_reports_completion_including_padding() {
+        let mut out = Vec::new();
+        let progress = Progress {
+            phase: Phase::Verifying,
+            bytes: 4_198_400,
+            total: Some(4_198_400),
+            eta: None,
+        };
+        write_progress(&mut out, progress).unwrap();
+        assert_eq!(out, b"\rVerifying: 4198400/4198400 bytes");
+    }
+
+    #[test]
+    fn exact_size_transfer_reports_both_phases() {
+        for phase in [Phase::Writing, Phase::Verifying] {
+            let mut out = Vec::new();
+            let progress = Progress {
+                phase,
+                bytes: 20_480,
+                total: Some(40_960),
+                eta: None,
+            };
+            write_progress(&mut out, progress).unwrap();
+            assert_eq!(out, format!("\r{phase:?}: 20480/40960 bytes").as_bytes());
+        }
+    }
+
+    #[test]
+    fn unknown_total_shows_only_processed_bytes_and_available_eta() {
+        let mut out = Vec::new();
+        let progress = Progress {
+            phase: Phase::Verifying,
+            bytes: 8192,
+            total: None,
+            eta: Some(Duration::from_secs(3)),
+        };
+        write_progress(&mut out, progress).unwrap();
+        assert_eq!(out, b"\rVerifying: 8192 bytes ETA 3s");
+    }
 
     #[test]
     fn warns_of_full_erasure_and_counts_zero_filled_bytes() {
