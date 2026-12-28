@@ -55,6 +55,8 @@ impl Topology {
             let path = disk.join(&part.name);
             if sectors(&path.join("start"))? != part.offset
                 || sectors(&path.join("size"))? != part.size
+                || !part.offset.is_multiple_of(u64::from(logical))
+                || !part.size.is_multiple_of(u64::from(logical))
             {
                 return Err(changed());
             }
@@ -212,24 +214,22 @@ mod tests {
     use crate::linux::Properties;
     use zbus::zvariant::{OwnedValue, Str};
 
-    #[test]
-    fn partition_requires_unique_number_and_selected_parent() {
-        let selected = super::super::tests::target();
-        let status = sysfs::Status {
+    fn status() -> sysfs::Status {
+        sysfs::Status {
             partitions: vec!["sdb1".into()],
             numbers: vec![2064, 2065],
             ..Default::default()
-        };
-        let check = |objects: &ManagedObjects| {
-            membership(objects, &selected.identity, &status, selected.device())
-        };
+        }
+    }
+
+    fn blocks(disk_size: u64, child_size: u64) -> ManagedObjects {
         let mut objects = ManagedObjects::new();
         let disk = ObjectPath::try_from("/block").unwrap();
         let child = ObjectPath::try_from("/child").unwrap();
         let drive = ObjectPath::try_from("/drive").unwrap();
         for (path, number, size, name) in [
-            (disk.clone(), 2064u64, 4096u64, "sdb"),
-            (child.clone(), 2065u64, 3584u64, "sdb1"),
+            (disk.clone(), 2064u64, disk_size, "sdb"),
+            (child.clone(), 2065u64, child_size, "sdb1"),
         ] {
             let bytes = format!("/dev/{name}\0").into_bytes();
             objects.entry(path.into()).or_default().insert(
@@ -246,16 +246,81 @@ mod tests {
                 ]),
             );
         }
-        assert!(check(&objects).is_err());
+        objects
+    }
+
+    fn add_partition(objects: &mut ManagedObjects, offset: u64, size: u64) {
+        let disk = ObjectPath::try_from("/block").unwrap();
+        let child = ObjectPath::try_from("/child").unwrap();
         objects.get_mut(&child).unwrap().insert(
             PARTITION.try_into().unwrap(),
             Properties::from([
                 ("Table".into(), disk.into()),
-                ("Offset".into(), 512u64.into()),
-                ("Size".into(), 3584u64.into()),
+                ("Offset".into(), offset.into()),
+                ("Size".into(), size.into()),
             ]),
         );
+    }
+
+    fn read_topology(logical: u32, offset: u64, size: u64) -> io::Result<Topology> {
+        let mut selected = super::super::tests::target();
+        selected.devices[0].size_bytes = 8192;
+        let root = tempfile::tempdir()?;
+        let disk = root.path();
+        fs::create_dir(disk.join("queue"))?;
+        fs::create_dir(disk.join("sdb1"))?;
+        fs::write(disk.join("size"), "16")?;
+        fs::write(disk.join("queue/physical_block_size"), "4096")?;
+        fs::write(disk.join("queue/logical_block_size"), logical.to_string())?;
+        fs::write(disk.join("sdb1/start"), (offset / 512).to_string())?;
+        fs::write(disk.join("sdb1/size"), (size / 512).to_string())?;
+        let mut objects = blocks(8192, size);
+        add_partition(&mut objects, offset, size);
+        Topology::read(
+            &objects,
+            &selected.identity,
+            &status(),
+            disk,
+            selected.device(),
+        )
+    }
+
+    #[test]
+    fn topology_accepts_logically_aligned_partitions() -> io::Result<()> {
+        for (logical, offset, size) in [(512, 512, 3584), (4096, 4096, 4096)] {
+            let topology = read_topology(logical, offset, size)?;
+            assert_eq!(topology.logical, logical);
+            assert_eq!(topology.partitions[0].offset, offset);
+            assert_eq!(topology.partitions[0].size, size);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn topology_rejects_misaligned_partition_offset() {
+        let err = read_topology(4096, 512, 4096).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn topology_rejects_misaligned_partition_length() {
+        let err = read_topology(4096, 4096, 512).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn partition_requires_unique_number_and_selected_parent() {
+        let selected = super::super::tests::target();
+        let status = status();
+        let check = |objects: &ManagedObjects| {
+            membership(objects, &selected.identity, &status, selected.device())
+        };
+        let mut objects = blocks(4096, 3584);
+        assert!(check(&objects).is_err());
+        add_partition(&mut objects, 512, 3584);
         assert_eq!(check(&objects).unwrap(), selected.topology.partitions);
+        let child = ObjectPath::try_from("/child").unwrap();
+        let drive = ObjectPath::try_from("/drive").unwrap();
         let duplicate = objects.get(&child).unwrap().clone();
         let alias = ObjectPath::try_from("/alias").unwrap();
         objects.insert(alias.clone().into(), duplicate);
