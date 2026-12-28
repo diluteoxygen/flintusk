@@ -120,10 +120,15 @@ fn inspect_with(
         let mut fields = line.split_ascii_whitespace();
         let number = device_number(fields.nth(2).ok_or_else(invalid)?)?;
         let target = fields.nth(1).ok_or_else(invalid)?;
-        // Btrfs can report an anonymous device number for a mounted subvolume.
+        fields
+            .next()
+            .filter(|field| *field != "-")
+            .ok_or_else(invalid)?;
         fields.find(|field| *field == "-").ok_or_else(invalid)?;
         let filesystem = fields.next().ok_or_else(invalid)?;
         let source = fields.next().ok_or_else(invalid)?;
+        fields.next().ok_or_else(invalid)?;
+        // Btrfs can report an anonymous device number for a mounted subvolume.
         let anonymous_block = libc::major(number) == 0
             && (source.starts_with('/') || matches!(filesystem, "btrfs" | "bcachefs"));
         if status.numbers.contains(&number)
@@ -159,6 +164,34 @@ fn inspect_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_missing_mount_options() -> io::Result<()> {
+        check_truncated_mount("2 1 8:16 / /media/disk - vfat /dev/sdb rw\n")
+    }
+
+    #[test]
+    fn reject_missing_superblock_options() -> io::Result<()> {
+        check_truncated_mount("2 1 8:17 / /media/data rw shared:1 - ext4 /dev/sdb1\n")
+    }
+
+    fn check_truncated_mount(record: &str) -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let disk = root.join("class/block/sdb");
+        fs::create_dir_all(disk.join("holders"))?;
+        fs::write(disk.join("removable"), "1\n")?;
+        fs::write(disk.join("dev"), "8:16\n")?;
+        fs::create_dir(root.join("self"))?;
+        fs::write(root.join("self/mountinfo"), record)?;
+        fs::write(root.join("swaps"), "Filename Type Size Used Priority\n")?;
+        let result = inspect_with(root, root, "sdb", |_, _| Err(invalid()));
+        assert_eq!(
+            result.err().map(|err| err.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        Ok(())
+    }
 
     #[test]
     fn partition_indices_must_be_canonical_and_unique() -> io::Result<()> {
@@ -240,7 +273,10 @@ mod tests {
         assert!(read().is_err());
         fs::remove_file(disk.join("partition"))?;
 
-        fs::write(&mounts, "2 1 8:16 / /media/disk rw - vfat /dev/sdb rw\n")?;
+        fs::write(
+            &mounts,
+            "2 1 8:16 / /media/disk rw shared:1 master:2 - vfat /dev/sdb rw\n",
+        )?;
         let status = read()?;
         assert!(status.mounted && !status.system);
         for path in ["/", "/boot", "/boot/efi"] {
