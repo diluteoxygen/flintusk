@@ -35,7 +35,7 @@ fn snapshot() -> zbus::Result<ManagedObjects> {
 impl DeviceEnumerator for LinuxDevices {
     fn enumerate(&self) -> io::Result<Vec<Device>> {
         let objects = snapshot().map_err(|e| io::Error::other(format!("UDisks2: {e}")))?;
-        collect(&objects, |name| {
+        collect_for_listing(&objects, |name| {
             sysfs::inspect(Path::new("/sys"), Path::new("/proc"), name)
         })
     }
@@ -67,9 +67,29 @@ fn block_name(block: &Properties) -> io::Result<String> {
     Ok(name.to_owned())
 }
 
+fn collect_for_listing(
+    objects: &ManagedObjects,
+    inspect: impl FnMut(&str) -> io::Result<sysfs::Status>,
+) -> io::Result<Vec<Device>> {
+    collect_devices(objects, inspect, LabelPolicy::Listing)
+}
+
 fn collect(
     objects: &ManagedObjects,
+    inspect: impl FnMut(&str) -> io::Result<sysfs::Status>,
+) -> io::Result<Vec<Device>> {
+    collect_devices(objects, inspect, LabelPolicy::Acquisition)
+}
+
+enum LabelPolicy {
+    Listing,
+    Acquisition,
+}
+
+fn collect_devices(
+    objects: &ManagedObjects,
     mut inspect: impl FnMut(&str) -> io::Result<sysfs::Status>,
+    labels: LabelPolicy,
 ) -> io::Result<Vec<Device>> {
     let mut blocks = HashMap::new();
     for interfaces in objects.values() {
@@ -97,21 +117,25 @@ fn collect(
             .ok_or_else(|| invalid("Drive"))?;
         let mut status = inspect(name)?;
         let mut unavailable = status.in_use.then_some(AccessError::InUse);
+        let mut membership_matches = true;
         for (other, (_, interfaces, parent)) in &blocks {
             if *parent == path
                 && interfaces.contains_key(PARTITION)
                 && !status.partitions.contains(other)
             {
+                membership_matches = false;
                 unavailable = Some(AccessError::Inconsistent);
             }
         }
         for node in std::iter::once(name).chain(&status.partitions) {
             let Some(&(props, ifaces, parent)) = blocks.get(node) else {
+                membership_matches = false;
                 unavailable = Some(AccessError::Inconsistent);
                 continue;
             };
             status.system |= property::<bool>(props, "HintSystem")?;
             if parent != path || ifaces.contains_key(PARTITION) != (node != name) {
+                membership_matches = false;
                 unavailable = Some(AccessError::Inconsistent);
             } else if property::<bool>(props, "ReadOnly")? {
                 unavailable = Some(AccessError::ReadOnly);
@@ -129,14 +153,26 @@ fn collect(
         }
         let label: &str = property(block, "IdLabel")?;
         let model: &str = property(drive, "Model")?;
+        let label = match labels {
+            LabelPolicy::Acquisition if label.is_empty() => model.trim(),
+            LabelPolicy::Listing if label.trim().is_empty() && !membership_matches => model.trim(),
+            LabelPolicy::Listing if label.trim().is_empty() => {
+                let mut candidates = status
+                    .partitions
+                    .iter()
+                    .filter_map(|node| blocks.get(node))
+                    .map(|(props, _, _)| property::<&str>(props, "IdLabel"))
+                    .filter(|label| !matches!(label, Ok(value) if value.trim().is_empty()));
+                match (candidates.next(), candidates.next()) {
+                    (Some(Ok(sole)), None) => sole,
+                    _ => model.trim(),
+                }
+            }
+            _ => label,
+        };
         devices.push(Device {
             id: format!("/dev/{name}"),
-            label: if label.is_empty() {
-                model.trim()
-            } else {
-                label
-            }
-            .to_owned(),
+            label: label.to_owned(),
             size_bytes: property(block, "Size")?,
             system: status.system,
             mounted: status.mounted,
