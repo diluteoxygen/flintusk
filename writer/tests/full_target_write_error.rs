@@ -36,6 +36,7 @@ enum WriteMode {
     FailAfterShortWrite,
     ZeroAfterShortWrite,
     InterruptAfterShortWrite,
+    CancelAfterShortWrite,
     CancelOnInterrupt,
     Recover,
 }
@@ -66,10 +67,10 @@ impl Write for Target<'_> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         let position = self.file.stream_position()?;
         if position >= FINAL_CHUNK as u64 {
-            let limit = if matches!(self.mode, WriteMode::InterruptAfterShortWrite) {
-                3
-            } else {
-                2
+            let limit = match self.mode {
+                WriteMode::CancelAfterShortWrite => 1,
+                WriteMode::InterruptAfterShortWrite => 3,
+                _ => 2,
             };
             assert!(self.final_writes.len() < limit, "unexpected final write");
             self.final_writes.push((position, buffer.len()));
@@ -94,6 +95,9 @@ impl Write for Target<'_> {
         if position == FINAL_CHUNK as u64 && !matches!(self.mode, WriteMode::Normal) {
             assert_eq!(buffer.len(), CHUNK);
             self.file.write_all(&buffer[..ALIGNMENT])?;
+            if matches!(self.mode, WriteMode::CancelAfterShortWrite) {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
             return Ok(ALIGNMENT);
         }
         self.file.write(buffer)
@@ -129,6 +133,7 @@ fn transfer(mode: WriteMode) -> io::Result<u64> {
         WriteMode::Normal
         | WriteMode::Recover
         | WriteMode::InterruptAfterShortWrite
+        | WriteMode::CancelAfterShortWrite
         | WriteMode::CancelOnInterrupt => None,
     };
     let image = hybrid();
@@ -175,7 +180,9 @@ fn transfer(mode: WriteMode) -> io::Result<u64> {
     );
 
     let remainder = ((FINAL_CHUNK + ALIGNMENT) as u64, CHUNK - ALIGNMENT);
-    if matches!(mode, WriteMode::InterruptAfterShortWrite) {
+    if matches!(mode, WriteMode::CancelAfterShortWrite) {
+        assert_eq!(target.final_writes, [(FINAL_CHUNK as u64, CHUNK)]);
+    } else if matches!(mode, WriteMode::InterruptAfterShortWrite) {
         assert_eq!(
             target.final_writes,
             [(FINAL_CHUNK as u64, CHUNK), remainder, remainder]
@@ -189,7 +196,10 @@ fn transfer(mode: WriteMode) -> io::Result<u64> {
             [(FINAL_CHUNK as u64, CHUNK), remainder]
         );
     }
-    let end = if matches!(mode, WriteMode::CancelOnInterrupt) {
+    let end = if matches!(
+        mode,
+        WriteMode::CancelAfterShortWrite | WriteMode::CancelOnInterrupt
+    ) {
         remainder.0
     } else {
         fail_at.unwrap_or(CAPACITY as u64)
@@ -245,6 +255,12 @@ fn interrupted_after_aligned_short_write_in_final_zero_fill_chunk_retries_remain
         transfer(WriteMode::InterruptAfterShortWrite).unwrap(),
         CAPACITY as u64
     );
+}
+
+#[test]
+fn cancellation_after_final_short_write_stops_before_retry() {
+    let error = transfer(WriteMode::CancelAfterShortWrite).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
 }
 
 #[test]
