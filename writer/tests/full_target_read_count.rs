@@ -76,6 +76,53 @@ fn oversized_count_after_short_read_withholds_source_and_padding() {
     assert_eq!(source.reads, 2);
 }
 
+struct InterruptedSource {
+    file: File,
+    reads: usize,
+}
+
+impl Read for InterruptedSource {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.reads += 1;
+        match self.reads {
+            1 => {
+                self.file.read_exact(&mut buffer[..CHUNK])?;
+                Ok(CHUNK)
+            }
+            2 => Err(ErrorKind::Interrupted.into()),
+            _ => panic!("source read after interruption"),
+        }
+    }
+}
+
+#[test]
+fn interrupted_short_read_permanently_fails_read_exact_until_fresh_reader() {
+    let (file, plan, image) = fixture();
+    let mut source = InterruptedSource { file, reads: 0 };
+    let mut reader = plan.reader(&mut source, || false);
+    let mut buffer = vec![0xff; image.len() + CHUNK];
+
+    let error = reader.read_exact(&mut buffer).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Other);
+    for _ in 0..2 {
+        assert_eq!(
+            reader.read(&mut buffer).unwrap_err().kind(),
+            ErrorKind::Other
+        );
+    }
+    drop(reader);
+    assert_eq!(source.reads, 2);
+    assert_eq!(buffer[..CHUNK], image[..CHUNK]);
+    assert_eq!(buffer[image.len()..], [0xff; CHUNK]);
+
+    source.file.rewind().unwrap();
+    let mut fresh = plan.reader(source.file, || false);
+    buffer.fill(0xff);
+    fresh.read_exact(&mut buffer).unwrap();
+    assert_eq!(buffer[..image.len()], image);
+    assert_eq!(buffer[image.len()..], [0; CHUNK]);
+}
+
 #[test]
 fn honest_reader_returns_complete_padded_target() {
     let (file, plan, mut expected) = fixture();
