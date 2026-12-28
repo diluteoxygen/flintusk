@@ -1,6 +1,8 @@
 use flintusk_image::{IsoLayout, detect_iso, validate_iso_volume};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 
+const CHUNK_BYTES: usize = 64 * 1024;
+
 /// Byte counts for a transfer that overwrites the entire target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FullTargetPlan {
@@ -82,7 +84,7 @@ impl FullTargetPlan {
         hash: &mut blake3::Hasher,
         mut cancelled: impl FnMut() -> bool,
     ) -> io::Result<()> {
-        static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
+        static ZEROS: [u8; CHUNK_BYTES] = [0; CHUNK_BYTES];
         let mut extended = hash.clone();
         let mut remaining = self.zero_fill_bytes;
         while remaining > 0 {
@@ -99,6 +101,82 @@ impl FullTargetPlan {
 
     pub fn target_bytes(&self) -> u64 {
         self.target_bytes
+    }
+
+    /// Stream a source positioned at its start, then zeros through target capacity.
+    /// Each read returns at most 64 KiB. Cancellation and errors end the transfer.
+    pub fn reader<'a>(
+        &self,
+        source: impl Read + 'a,
+        cancelled: impl FnMut() -> bool + 'a,
+    ) -> impl Read + 'a {
+        FullTargetReader {
+            source,
+            source_left: self.source_bytes,
+            zeros_left: self.zero_fill_bytes,
+            cancelled,
+            failed: false,
+        }
+    }
+}
+
+struct FullTargetReader<R, C> {
+    source: R,
+    source_left: u64,
+    zeros_left: u64,
+    cancelled: C,
+    failed: bool,
+}
+
+impl<R: Read, C: FnMut() -> bool> FullTargetReader<R, C> {
+    fn check_cancel(&mut self) -> io::Result<()> {
+        if (self.cancelled)() {
+            // Read helpers retry Interrupted automatically.
+            return Err(io::Error::other("cancelled"));
+        }
+        Ok(())
+    }
+
+    fn fill(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut used = 0;
+        while used < buffer.len() && self.source_left > 0 {
+            self.check_cancel()?;
+            let limit = self.source_left.min((buffer.len() - used) as u64) as usize;
+            let count = self.source.read(&mut buffer[used..used + limit])?;
+            if count == 0 {
+                return Err(io::Error::new(ErrorKind::UnexpectedEof, "source truncated"));
+            }
+            if count > limit {
+                return Err(io::Error::new(ErrorKind::InvalidData, "invalid read count"));
+            }
+            used += count;
+            self.source_left -= count as u64;
+            if self.source_left == 0 {
+                self.check_cancel()?;
+                if self.source.read(&mut [0])? != 0 {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "source grew"));
+                }
+            }
+        }
+        let zeros = self.zeros_left.min((buffer.len() - used) as u64) as usize;
+        if zeros > 0 {
+            self.check_cancel()?;
+            buffer[used..used + zeros].fill(0);
+            self.zeros_left -= zeros as u64;
+        }
+        Ok(used + zeros)
+    }
+}
+
+impl<R: Read, C: FnMut() -> bool> Read for FullTargetReader<R, C> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.failed {
+            return Err(io::Error::other("full-target reader failed"));
+        }
+        let length = buffer.len().min(CHUNK_BYTES);
+        let result = self.fill(&mut buffer[..length]);
+        self.failed = result.is_err();
+        result
     }
 }
 
@@ -229,6 +307,104 @@ mod tests {
             assert_eq!(checks, allowed_chunks + 1);
             assert_eq!(hash.finalize(), blake3::hash(&bytes));
         }
+    }
+
+    #[test]
+    fn reader_matches_padded_fixture_and_planned_digest() {
+        let mut expanded = hybrid();
+        expanded.extend([0x7f; 512]);
+        for (bytes, target) in [
+            (vec![0x5a; 4096], 4096),
+            (vec![0x5a; 1025], 4096),
+            (expanded, 256 * 1024),
+        ] {
+            let plan = FullTargetPlan::new(&mut Cursor::new(&bytes), target, 4096).unwrap();
+            let mut hash = blake3::Hasher::new();
+            hash.update(&bytes);
+            plan.hash_zero_fill(&mut hash, || false).unwrap();
+
+            let mut fixture = bytes.clone();
+            fixture.resize(target as usize, 0);
+            let mut source = Cursor::new(bytes);
+            let mut reader = plan.reader(&mut source, || false);
+            let mut output = Vec::new();
+            let mut buffer = [0xcc; 128 * 1024];
+            assert_eq!(reader.read(&mut []).unwrap(), 0);
+            loop {
+                buffer.fill(0xcc);
+                let count = reader.read(&mut buffer).unwrap();
+                if count == 0 {
+                    break;
+                }
+                assert!(count <= 64 * 1024);
+                output.extend_from_slice(&buffer[..count]);
+            }
+            assert_eq!(reader.read(&mut buffer).unwrap(), 0);
+            assert_eq!(output, fixture);
+            assert_eq!(blake3::hash(&output), hash.finalize());
+        }
+    }
+
+    #[test]
+    fn reader_handles_partial_source_reads_across_padding_boundary() {
+        let bytes = vec![0xab; 1025];
+        let plan = FullTargetPlan::new(&mut Cursor::new(&bytes), 4096, 4096).unwrap();
+        struct ShortReads<R>(R);
+        impl<R: Read> Read for ShortReads<R> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let limit = buffer.len().min(7);
+                self.0.read(&mut buffer[..limit])
+            }
+        }
+        let mut reader = plan.reader(ShortReads(Cursor::new(bytes.clone())), || false);
+        let mut output = Vec::new();
+        reader.read_to_end(&mut output).unwrap();
+        let mut fixture = bytes;
+        fixture.resize(4096, 0);
+        assert_eq!(output, fixture);
+        let mut hash = blake3::Hasher::new();
+        hash.update(&fixture[..1025]);
+        plan.hash_zero_fill(&mut hash, || false).unwrap();
+        assert_eq!(blake3::hash(&output), hash.finalize());
+    }
+
+    #[test]
+    fn reader_rejects_changed_lengths_before_returning_final_chunk() {
+        for target in [512, 4096] {
+            let mut source = Cursor::new(vec![0x5a; 512]);
+            let plan = FullTargetPlan::new(&mut source, target, target as u32).unwrap();
+            source.get_mut().truncate(511);
+            let mut reader = plan.reader(source, || false);
+            let mut buffer = [0; 512];
+            assert_eq!(
+                reader.read(&mut buffer).unwrap_err().kind(),
+                ErrorKind::UnexpectedEof
+            );
+            assert!(reader.read(&mut buffer).is_err());
+
+            let mut reader = plan.reader(Cursor::new([0x5a; 513]), || false);
+            assert_eq!(
+                reader.read(&mut buffer).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert!(reader.read(&mut buffer).is_err());
+        }
+    }
+
+    #[test]
+    fn reader_cancels_during_zero_fill_on_a_large_target() {
+        let bytes = hybrid();
+        let plan = FullTargetPlan::new(&mut Cursor::new(&bytes), u64::MAX - 4095, 4096).unwrap();
+        let cancel = std::cell::Cell::new(false);
+        let mut reader = plan.reader(Cursor::new(&bytes), || cancel.get());
+        let mut output = vec![0; bytes.len()];
+        reader.read_exact(&mut output).unwrap();
+        assert_eq!(output, bytes);
+        let mut tail = [0xff; 64 * 1024];
+        reader.read_exact(&mut tail).unwrap();
+        assert_eq!(tail, [0; 64 * 1024]);
+        cancel.set(true);
+        assert_eq!(reader.read(&mut tail).unwrap_err().to_string(), "cancelled");
     }
 
     #[test]
