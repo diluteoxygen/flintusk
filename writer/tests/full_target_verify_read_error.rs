@@ -32,6 +32,7 @@ fn hybrid() -> Vec<u8> {
 enum ReadFault {
     None,
     Denied,
+    Oversized,
     PersistentInterrupted,
     Interrupted { corrupt_last_byte: bool },
 }
@@ -60,15 +61,23 @@ impl Read for Target<'_> {
                     self.read_errors += 1;
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, READ_ERROR));
                 }
-                ReadFault::Interrupted { .. } | ReadFault::PersistentInterrupted
+                ReadFault::Interrupted { .. }
+                | ReadFault::PersistentInterrupted
+                | ReadFault::Oversized
                     if self.read_bytes == 2 * CHUNK =>
                 {
                     assert_eq!(buffer.len(), CHUNK);
                     buffer = &mut buffer[..4096];
                 }
-                ReadFault::Interrupted { .. } | ReadFault::PersistentInterrupted => {
+                ReadFault::Interrupted { .. }
+                | ReadFault::PersistentInterrupted
+                | ReadFault::Oversized => {
                     assert_eq!(offset, (2 * CHUNK + 4096) as u64);
                     assert_eq!(buffer.len(), CHUNK - 4096);
+                    if matches!(self.fault, ReadFault::Oversized) {
+                        self.read_errors += 1;
+                        return Ok(CHUNK);
+                    }
                     if matches!(self.fault, ReadFault::PersistentInterrupted) {
                         self.read_errors += 1;
                         assert!(
@@ -143,6 +152,13 @@ fn tail_read_error_stops_verification_and_allows_retry() {
     for fault in [ReadFault::Denied, ReadFault::None] {
         verify(&mut file, fault);
     }
+}
+
+#[test]
+fn oversized_count_after_short_tail_read_stops_verification_and_allows_retry() {
+    let mut file = tempfile::tempfile().unwrap();
+    verify(&mut file, ReadFault::Oversized);
+    verify(&mut file, ReadFault::None);
 }
 
 #[test]
@@ -221,7 +237,14 @@ fn verify(file: &mut File, fault: ReadFault) {
     assert_eq!(target.written, CAPACITY);
     assert_eq!(target.flushes, 1);
     assert_eq!(target.syncs.get(), 1);
-    if matches!(fault, ReadFault::PersistentInterrupted) {
+    if matches!(fault, ReadFault::Oversized) {
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "invalid read count");
+        assert_eq!(target.read_errors, 1);
+        assert_eq!(target.read_bytes, 2 * CHUNK + 4096);
+        assert_eq!(verified, progress[..2]);
+    } else if matches!(fault, ReadFault::PersistentInterrupted) {
         let error = result.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert_eq!(error.to_string(), FINAL_ERROR);
