@@ -35,6 +35,7 @@ enum WriteMode {
     Fail,
     FailAfterShortWrite,
     ZeroAfterShortWrite,
+    InterruptAfterShortWrite,
     Recover,
 }
 
@@ -63,8 +64,18 @@ impl Write for Target {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         let position = self.file.stream_position()?;
         if position >= FINAL_CHUNK as u64 {
-            assert!(self.final_writes.len() < 2, "unexpected third final write");
+            let limit = if matches!(self.mode, WriteMode::InterruptAfterShortWrite) {
+                3
+            } else {
+                2
+            };
+            assert!(self.final_writes.len() < limit, "unexpected final write");
             self.final_writes.push((position, buffer.len()));
+            if matches!(self.mode, WriteMode::InterruptAfterShortWrite)
+                && self.final_writes.len() == 2
+            {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
         }
         if self.fail_at == Some(position) {
             if matches!(self.mode, WriteMode::ZeroAfterShortWrite) {
@@ -107,7 +118,7 @@ fn transfer(mode: WriteMode) -> io::Result<u64> {
         WriteMode::FailAfterShortWrite | WriteMode::ZeroAfterShortWrite => {
             Some((FINAL_CHUNK + ALIGNMENT) as u64)
         }
-        WriteMode::Normal | WriteMode::Recover => None,
+        WriteMode::Normal | WriteMode::Recover | WriteMode::InterruptAfterShortWrite => None,
     };
     let image = hybrid();
     let mut source = Cursor::new(&image);
@@ -130,8 +141,8 @@ fn transfer(mode: WriteMode) -> io::Result<u64> {
         read_bytes: 0,
     };
     target.file.write_all(&vec![PREFILL; CAPACITY]).unwrap();
-    let mut written = 0;
-    let mut verified = None;
+    let mut written = Vec::new();
+    let mut verified = Vec::new();
     let result = write_image(
         plan.reader(source, || false),
         &mut target,
@@ -144,30 +155,35 @@ fn transfer(mode: WriteMode) -> io::Result<u64> {
         |event| {
             assert_eq!(event.total, Some(CAPACITY as u64));
             match event.phase {
-                Phase::Writing => written = event.bytes,
-                Phase::Verifying => verified = Some(event.bytes),
+                Phase::Writing => written.push(event.bytes),
+                Phase::Verifying => verified.push(event.bytes),
             }
         },
     );
 
-    if matches!(mode, WriteMode::Recover | WriteMode::ZeroAfterShortWrite) {
+    let remainder = ((FINAL_CHUNK + ALIGNMENT) as u64, CHUNK - ALIGNMENT);
+    if matches!(mode, WriteMode::InterruptAfterShortWrite) {
         assert_eq!(
             target.final_writes,
-            [
-                (FINAL_CHUNK as u64, CHUNK),
-                ((FINAL_CHUNK + ALIGNMENT) as u64, CHUNK - ALIGNMENT),
-            ]
+            [(FINAL_CHUNK as u64, CHUNK), remainder, remainder]
+        );
+    } else if matches!(mode, WriteMode::Recover | WriteMode::ZeroAfterShortWrite) {
+        assert_eq!(
+            target.final_writes,
+            [(FINAL_CHUNK as u64, CHUNK), remainder]
         );
     }
     let end = fail_at.unwrap_or(CAPACITY as u64);
-    let completed = if fail_at.is_some() {
-        FINAL_CHUNK
+    let progress = [CHUNK as u64, FINAL_CHUNK as u64, CAPACITY as u64];
+    if fail_at.is_some() {
+        assert_eq!(written, progress[..2]);
+        assert!(verified.is_empty());
+        assert_eq!(target.read_bytes, 0);
     } else {
-        CAPACITY
-    };
-    assert_eq!(written, completed as u64);
-    assert_eq!(verified, fail_at.is_none().then_some(CAPACITY as u64));
-    assert_eq!(target.read_bytes, verified.unwrap_or(0) as usize);
+        assert_eq!(written, progress);
+        assert_eq!(verified, progress);
+        assert_eq!(target.read_bytes, CAPACITY);
+    }
     target.file.rewind().unwrap();
     let mut stored = Vec::new();
     target.file.read_to_end(&mut stored).unwrap();
@@ -201,6 +217,14 @@ fn aligned_short_write_in_final_zero_fill_chunk_stops_on_zero_write() {
 #[test]
 fn aligned_short_write_in_final_zero_fill_chunk_retries_remainder() {
     assert_eq!(transfer(WriteMode::Recover).unwrap(), CAPACITY as u64);
+}
+
+#[test]
+fn interrupted_after_aligned_short_write_in_final_zero_fill_chunk_retries_remainder() {
+    assert_eq!(
+        transfer(WriteMode::InterruptAfterShortWrite).unwrap(),
+        CAPACITY as u64
+    );
 }
 
 #[test]
