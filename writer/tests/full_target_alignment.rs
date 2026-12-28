@@ -79,7 +79,7 @@ fn writes_and_verifies_unaligned_hybrid_through_final_sector() {
     plan.hash_zero_fill(&mut hash, || false).unwrap();
     let expected = hash.finalize();
 
-    for corrupt in [false, true] {
+    for corrupt_at in [None, Some(image.len()), Some(CAPACITY - 1)] {
         let mut target = Target {
             file: tempfile::tempfile().unwrap(),
             device: Device {
@@ -108,8 +108,8 @@ fn writes_and_verifies_unaligned_hybrid_through_final_sector() {
                 assert_eq!(event.total, Some(CAPACITY as u64));
                 if event.bytes == CAPACITY as u64 {
                     completed.push(event.phase);
-                    if corrupt && event.phase == Phase::Writing {
-                        fixture.seek(SeekFrom::End(-1)).unwrap();
+                    if let Some(offset) = corrupt_at.filter(|_| event.phase == Phase::Writing) {
+                        fixture.seek(SeekFrom::Start(offset as u64)).unwrap();
                         fixture.write_all(&[1]).unwrap();
                     }
                 }
@@ -121,11 +121,12 @@ fn writes_and_verifies_unaligned_hybrid_through_final_sector() {
         target.read_to_end(&mut stored).unwrap();
         assert_eq!(stored.len(), CAPACITY);
         assert_eq!(stored[..image.len()], image);
-        if corrupt {
+        if let Some(offset) = corrupt_at {
             let error = result.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert_eq!(error.to_string(), "verification failed");
-            assert_eq!(stored.pop(), Some(1));
+            assert_eq!(stored[offset], 1);
+            stored[offset] = 0;
         } else {
             assert_eq!(result.unwrap(), CAPACITY as u64);
             assert_eq!(blake3::hash(&stored), expected);
