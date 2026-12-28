@@ -211,8 +211,13 @@ fn padded_size(source_bytes: u64, alignment: u32) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::{Options, Phase, Progress, write_checked};
+    use flintusk_core::Device;
     use flintusk_image::build_gpt;
-    use std::io::Cursor;
+    use flintusk_platform::RawDevice;
+    use std::fs::File;
+    use std::io::{Cursor, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn hybrid() -> Vec<u8> {
         let mut bytes = vec![0; 20 * 2048];
@@ -405,6 +410,143 @@ mod tests {
         assert_eq!(tail, [0; 64 * 1024]);
         cancel.set(true);
         assert_eq!(reader.read(&mut tail).unwrap_err().to_string(), "cancelled");
+    }
+
+    struct Target {
+        device: Device,
+        file: File,
+    }
+
+    impl Read for Target {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.file.read(buf)
+        }
+    }
+
+    impl Write for Target {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.file.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    impl Seek for Target {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.file.seek(pos)
+        }
+    }
+
+    impl RawDevice for Target {
+        fn device(&self) -> &Device {
+            &self.device
+        }
+
+        fn sync_all(&self) -> io::Result<()> {
+            self.file.sync_all()
+        }
+    }
+
+    const CAPACITY: usize = 4 * 1024 * 1024 + 4096;
+
+    fn transfer(
+        image: &[u8],
+        capacity: usize,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(Progress, &mut File),
+    ) -> (io::Result<u64>, Vec<u8>, blake3::Hash) {
+        let mut target = Target {
+            device: Device {
+                id: "fixture".into(),
+                label: "USB".into(),
+                size_bytes: capacity as u64,
+                removable: true,
+                system: false,
+                mounted: false,
+                unavailable: None,
+            },
+            file: tempfile::tempfile().unwrap(),
+        };
+        target.file.write_all(&vec![0xa5; capacity]).unwrap();
+        let mut source = Cursor::new(image);
+        let plan = FullTargetPlan::new(&mut source, target.device.size_bytes, 4096).unwrap();
+        let mut hash = blake3::Hasher::new();
+        hash.update(image);
+        plan.hash_zero_fill(&mut hash, || false).unwrap();
+        let expected = hash.finalize();
+        let mut fixture = target.file.try_clone().unwrap();
+        let result = write_checked(
+            plan.reader(source, || cancel.load(Ordering::Relaxed)),
+            &mut target,
+            Options {
+                expected_bytes: Some(plan.target_bytes()),
+                alignment: 4096,
+                queue_depth: 1,
+            },
+            cancel,
+            |event| progress(event, &mut fixture),
+            expected,
+        );
+        target.file.rewind().unwrap();
+        let mut bytes = Vec::new();
+        target.file.read_to_end(&mut bytes).unwrap();
+        (result, bytes, expected)
+    }
+
+    #[test]
+    fn full_target_overwrites_and_verifies_every_byte() {
+        let image = hybrid();
+        for capacity in [image.len(), CAPACITY] {
+            let mut totals = Vec::new();
+            let (result, bytes, expected) =
+                transfer(&image, capacity, &AtomicBool::new(false), |event, _| {
+                    assert_eq!(event.total, Some(capacity as u64));
+                    if event.bytes == capacity as u64 {
+                        totals.push(event.phase);
+                    }
+                });
+            assert_eq!(result.unwrap(), capacity as u64);
+            assert_eq!(totals, [Phase::Writing, Phase::Verifying]);
+            assert_eq!(bytes.len(), capacity);
+            assert_eq!(&bytes[..image.len()], image);
+            assert!(bytes[image.len()..].iter().all(|&byte| byte == 0));
+            assert_eq!(blake3::hash(&bytes), expected);
+        }
+    }
+
+    #[test]
+    fn full_target_rejects_corruption_in_last_sector() {
+        let (result, bytes, _) = transfer(
+            &hybrid(),
+            CAPACITY,
+            &AtomicBool::new(false),
+            |event, file| {
+                if event.phase == Phase::Writing && event.bytes == CAPACITY as u64 {
+                    file.seek(SeekFrom::End(-1)).unwrap();
+                    file.write_all(&[1]).unwrap();
+                }
+            },
+        );
+        assert_eq!(bytes.last(), Some(&1));
+        assert_eq!(result.unwrap_err().to_string(), "verification failed");
+    }
+
+    #[test]
+    fn full_target_cancels_during_zero_fill() {
+        let image = hybrid();
+        let cancel = AtomicBool::new(false);
+        let mut written = 0;
+        let (result, bytes, _) = transfer(&image, CAPACITY, &cancel, |event, _| {
+            assert_eq!(event.phase, Phase::Writing);
+            written = event.bytes as usize;
+            assert!(image.len() < written && written < CAPACITY);
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Interrupted);
+        assert!(bytes[image.len()..written].iter().all(|&byte| byte == 0));
+        assert!(bytes[written..].iter().all(|&byte| byte == 0xa5));
     }
 
     #[test]
