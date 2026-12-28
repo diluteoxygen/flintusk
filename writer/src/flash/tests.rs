@@ -199,6 +199,67 @@ fn bad_confirmation_or_changed_source_never_opens_target() -> io::Result<()> {
 }
 
 #[test]
+fn windows_source_identity_checked_before_writing() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("disk.img");
+    fs::write(&path, image())?;
+    let cancel = AtomicBool::new(false);
+    #[cfg(unix)]
+    use std::os::fd::AsRawFd;
+    #[cfg(windows)]
+    use std::os::windows::io::AsRawHandle;
+    #[cfg(unix)]
+    let handle = File::as_raw_fd;
+    #[cfg(windows)]
+    let handle = File::as_raw_handle;
+
+    let original = Some((7, [1; 16]));
+    let mut other_id = [1; 16];
+    other_id[15] = 2;
+    let missing_id = Some((7, [0; 16]));
+    let missing_volume = Some((0, [1; 16]));
+    for (saved, reopened) in [
+        (original, Some((7, other_id))),
+        (original, Some((8, [1; 16]))),
+        (original, None),
+        (None, original),
+        (missing_id, missing_id),
+        (missing_volume, missing_volume),
+        (original, original),
+    ] {
+        let mut source = Source::open(&path, &cancel)?;
+        let retained = handle(&source.file);
+        source.identity = Some(Box::new(move |file| {
+            let identity = if handle(file) == retained {
+                saved
+            } else {
+                reopened
+            };
+            let (volume, id) = identity.ok_or(io::ErrorKind::Unsupported)?;
+            Ok(FileIdentity { volume, id })
+        }));
+        let output = tempfile::tempfile()?;
+        let result = execute(
+            source,
+            &device(),
+            "4096",
+            "USB A",
+            &cancel,
+            || target(&output),
+            |_| Ok(()),
+        );
+        if saved == original && reopened == original {
+            assert_eq!(result?, 1024);
+            assert_eq!(output.metadata()?.len(), 4096);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(output.metadata()?.len(), 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn checks_opened_target_then_writes_and_verifies() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("disk.img");
