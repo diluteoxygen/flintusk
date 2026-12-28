@@ -43,6 +43,10 @@ fn distinguishes_partitioned_images_from_plain_installers() {
     bytes[458..462].copy_from_slice(&sectors.to_le_bytes());
     check_mode(&bytes, Ok("hybrid\traw-copy"));
 
+    disc::add(&mut bytes, 18, b"DATA.BIN;1", 30, 2048, 128);
+    disc::add(&mut bytes, 18, b"DATA.BIN;1", 32, 2048, 0);
+    check_mode(&bytes, Ok("hybrid\traw-copy"));
+
     bytes[454..458].copy_from_slice(&u32::MAX.to_le_bytes());
     check_mode(&bytes, Err("MBR partition exceeds image size"));
 }

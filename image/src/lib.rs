@@ -22,12 +22,14 @@ pub use fat32::{
 pub use install::{
     DEFAULT_PART_BYTES, InstallMode, MediaEntry, WindowsFiles, WindowsImagePlan, WindowsOptions,
     WindowsPlan, create_windows_image, install_windows_media, plan_media_image, plan_windows_media,
+    recommend_install_mode,
 };
 pub use iso::tree::{IsoTreeEntry, read_iso_tree};
 pub use iso::{
     IsoEntry, IsoFileExtents, IsoLayout, copy_iso_file, detect_iso, find_uefi_x64,
     find_windows_boot_wim, find_windows_install_wim, find_windows_install_wim_extents,
     plan_windows_install_wim_split, read_iso_directory, read_iso_file, read_iso_root,
+    validate_iso_volume,
 };
 pub use partition::disk::{DiskFormat, DiskLayout, inspect_media_image};
 pub use partition::{GptLayout, build_gpt, build_mbr};

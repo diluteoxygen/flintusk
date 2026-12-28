@@ -35,6 +35,9 @@ The command reads the ISO without opening a destination.
 | Hybrid ISO (`raw-copy`) | Use `hybrid` to copy the image to a new file and verify it. |
 | Plain Windows ISO (`windows-extract`) | Use `plan` to check space, then `image` to create a FAT32 image. |
 
+If the result includes `--split 4294967295`, pass that option to both
+`plan` and `image`. The installer needs larger parts than the default allows.
+
 If the command refuses an image, check the reported reason before proceeding.
 Use `split` to write a standalone WIM to a new directory of parts. See
 the [Windows media guide](docs/windows-media.md) for examples, size limits

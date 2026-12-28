@@ -1,5 +1,6 @@
 use flintusk_image::{
-    IsoLayout, WindowsOptions, detect_iso, open_media_source, plan_windows_media, read_iso_root,
+    InstallMode, IsoLayout, detect_iso, open_media_source, recommend_install_mode,
+    validate_iso_volume,
 };
 use std::io::{self, Write};
 use std::path::Path;
@@ -9,17 +10,19 @@ pub fn run(path: &Path) -> io::Result<()> {
     let mode = match detect_iso(&mut source)? {
         IsoLayout::Hybrid => {
             // Partition bounds alone do not validate the declared ISO volume and root.
-            read_iso_root(&mut source)?;
+            validate_iso_volume(&mut source)?;
             "hybrid\traw-copy"
         }
         IsoLayout::Plain => {
-            // Planning validates the installer without serializing a split set or its GUID.
-            plan_windows_media(&mut source, WindowsOptions::new([1; 16])).map_err(|error| {
+            let install = recommend_install_mode(&mut source).map_err(|error| {
                 io::Error::new(
                     error.kind(),
                     format!("plain ISO cannot be extracted: {error}"),
                 )
             })?;
+            if let InstallMode::Split(limit) = install {
+                return writeln!(io::stdout(), "plain\twindows-extract\t--split {limit}");
+            }
             "plain\twindows-extract"
         }
         IsoLayout::NotIso => {

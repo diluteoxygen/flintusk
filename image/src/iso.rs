@@ -125,6 +125,12 @@ pub struct IsoEntry {
     pub is_dir: bool,
 }
 
+/// Validate the primary volume and root extent without interpreting files.
+/// A raw copy supports directory records that extraction cannot represent.
+pub fn validate_iso_volume<R: Read + Seek>(source: &mut R) -> io::Result<()> {
+    crate::transfer::with_position(source, |source| parse_volume(source).map(|_| ()))
+}
+
 /// Read the primary ISO9660 root directory, preserving ISO identifiers (including
 /// version suffixes) and excluding the current and parent directory records.
 /// Supports single-volume images with 2048-byte logical blocks and contiguous,
