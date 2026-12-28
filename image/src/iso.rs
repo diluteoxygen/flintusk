@@ -5,6 +5,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 pub(crate) mod tree;
 
 const SECTOR: u64 = 2048;
+const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
 const DESCRIPTORS: u64 = 16 * SECTOR;
 const MAX_DESCRIPTORS: usize = 64;
 const MAX_DIRECTORY_BYTES: u64 = 16 * 1024 * 1024;
@@ -19,6 +20,7 @@ pub enum IsoLayout {
 
 /// Detect an ISO image's layout from its volume descriptors and partition metadata.
 ///
+/// A hybrid with a primary GPT signature requires a protective MBR entry.
 /// A protective MBR requires matching primary and backup GPT structures,
 /// checksums and non-overlapping partitions inside the usable range.
 /// The first 64 volume descriptors must include the terminator.
@@ -77,6 +79,12 @@ fn detect_layout<R: Read + Seek>(source: &mut R) -> io::Result<IsoLayout> {
     }
     if protective {
         validate_gpt(source, size)?;
+    } else if hybrid {
+        let mut signature = [0; 8];
+        source.read_exact(&mut signature)?;
+        if &signature == GPT_SIGNATURE {
+            return Err(invalid("GPT header without protective MBR partition"));
+        }
     }
     Ok(if hybrid {
         IsoLayout::Hybrid
@@ -810,7 +818,7 @@ fn validate_gpt<R: Read + Seek>(source: &mut R, size: u64) -> io::Result<()> {
     let field32 = |offset| u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap());
     let field64 = |offset| u64::from_le_bytes(header[offset..offset + 8].try_into().unwrap());
     let header_size = field32(12) as usize;
-    if &header[..8] != b"EFI PART"
+    if &header[..8] != GPT_SIGNATURE
         || field32(8) != 0x0001_0000
         || !(92..=512).contains(&header_size)
         || field32(20) != 0
