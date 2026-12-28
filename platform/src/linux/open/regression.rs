@@ -4,6 +4,90 @@ use std::io;
 const DISK: u64 = 2064;
 const CHILD: u64 = 2065;
 
+mod replies {
+    use super::super::{decode_open_reply, tests::target};
+    use std::{
+        fs::File,
+        io::{self, Read, Seek, Write},
+    };
+    use zbus::{Message, message::Builder, zvariant::Fd};
+
+    fn reply() -> Builder<'static> {
+        let request = Message::method_call("/block", "OpenDevice")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        Message::method_return(&request.header()).unwrap()
+    }
+
+    fn file_reply() -> io::Result<(Message, File)> {
+        let mut fixture = tempfile::NamedTempFile::new()?;
+        fixture.write_all(b"fixture")?;
+        fixture.rewind()?;
+        // Track the lifetime of this open file description across fd duplication.
+        fixture.as_file().lock()?;
+        let observer = fixture.reopen()?;
+        let message = reply().build(&Fd::from(fixture.as_file())).unwrap();
+        Ok((message, observer))
+    }
+
+    #[test]
+    fn decoded_file_outlives_reply_and_owns_the_descriptor() -> io::Result<()> {
+        let (message, observer) = file_reply()?;
+        let mut file = decode_open_reply(message)?;
+        assert!(matches!(
+            observer.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)?;
+        assert_eq!(contents, b"fixture");
+        drop(file);
+        observer.try_lock()?;
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_malformed_descriptors_are_errors() {
+        let fixture = tempfile::NamedTempFile::new().unwrap();
+        fixture.as_file().lock().unwrap();
+        let observer = fixture.reopen().unwrap();
+        let fd = Fd::from(fixture.as_file());
+        let owned = std::os::fd::OwnedFd::from(fixture.as_file().try_clone().unwrap());
+        for message in [
+            reply().build(&()).unwrap(),
+            reply().build(&0u32).unwrap(),
+            reply().build(&(&fd, &fd)).unwrap(),
+            // SAFETY: the body encodes a single zero index in either byte order.
+            // Deliberately omit the referenced descriptor.
+            unsafe { reply().build_raw_body(&[0; 4], "h", vec![]) }.unwrap(),
+            // SAFETY: the body has the correct width for an fd index, but
+            // the index is out of bounds in either byte order.
+            unsafe { reply().build_raw_body(&[1; 4], "h", vec![owned.into()]) }.unwrap(),
+        ] {
+            assert!(decode_open_reply(message).is_err());
+        }
+        drop(fixture);
+        observer.try_lock().unwrap();
+    }
+
+    #[test]
+    fn rejected_regular_file_closes_without_writes() -> io::Result<()> {
+        let (message, mut observer) = file_reply()?;
+        let file = decode_open_reply(message)?;
+        assert_eq!(
+            target().validate_descriptor(&file).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        drop(file);
+        observer.try_lock()?;
+        let mut contents = Vec::new();
+        observer.read_to_end(&mut contents)?;
+        assert_eq!(contents, b"fixture");
+        Ok(())
+    }
+}
+
 #[test]
 fn desktop_generation_survives_topology_validation_but_not_replacement() -> io::Result<()> {
     use super::{BLOCK, DRIVE, LinuxDevices, ManagedObjects, ObjectPath, Value};

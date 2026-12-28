@@ -338,7 +338,22 @@ fn udisks_open(request: OpenRequest<'_>) -> io::Result<File> {
                 format!("UDisks2 OpenDevice failed; no fallback attempted: {e}"),
             )
         })?;
-    let fd: zbus::zvariant::OwnedFd = reply.body().deserialize().map_err(io::Error::other)?;
+    decode_open_reply(reply)
+}
+
+fn decode_open_reply(reply: zbus::Message) -> io::Result<File> {
+    let body = reply.body();
+    if reply.message_type() != zbus::message::Type::MethodReturn
+        || body.signature() != &zbus::zvariant::Signature::Fd
+        || body.len() != size_of::<u32>()
+        || body.data().fds().len() != 1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a single descriptor from UDisks2 OpenDevice",
+        ));
+    }
+    let fd: zbus::zvariant::OwnedFd = body.deserialize().map_err(io::Error::other)?;
     Ok(File::from(OwnedFd::from(fd)))
 }
 
