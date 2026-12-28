@@ -10,6 +10,8 @@ use flintusk_platform::RawDevice;
 use flintusk_writer::{FullTargetPlan, Options, Phase, write_image};
 
 const CHUNK: usize = 4 * 1024 * 1024;
+const ALIGNMENT: usize = 4096;
+const FINAL_CHUNK: usize = 2 * CHUNK;
 const CAPACITY: usize = 3 * CHUNK;
 const PREFILL: u8 = 0xa5;
 const WRITE_ERROR: &str = "injected zero-fill write error";
@@ -48,8 +50,16 @@ impl Read for Target {
 
 impl Write for Target {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if self.fail_at == Some(self.file.stream_position()?) {
-            return Err(io::Error::new(io::ErrorKind::StorageFull, WRITE_ERROR));
+        if let Some(fail_at) = self.fail_at {
+            let position = self.file.stream_position()?;
+            if position == fail_at {
+                return Err(io::Error::new(io::ErrorKind::StorageFull, WRITE_ERROR));
+            }
+            if position == FINAL_CHUNK as u64 && fail_at == position + ALIGNMENT as u64 {
+                assert_eq!(buffer.len(), CHUNK);
+                self.file.write_all(&buffer[..ALIGNMENT])?;
+                return Ok(ALIGNMENT);
+            }
         }
         self.file.write(buffer)
     }
@@ -78,7 +88,7 @@ impl RawDevice for Target {
 fn transfer(fail_at: Option<u64>) -> io::Result<u64> {
     let image = hybrid();
     let mut source = Cursor::new(&image);
-    let plan = FullTargetPlan::new(&mut source, CAPACITY as u64, 4096).unwrap();
+    let plan = FullTargetPlan::new(&mut source, CAPACITY as u64, ALIGNMENT as u32).unwrap();
     assert_eq!(plan.zero_fill_bytes(), (2 * CHUNK) as u64);
     let mut target = Target {
         file: tempfile::tempfile().unwrap(),
@@ -102,7 +112,7 @@ fn transfer(fail_at: Option<u64>) -> io::Result<u64> {
         &mut target,
         Options {
             expected_bytes: Some(plan.target_bytes()),
-            alignment: 4096,
+            alignment: ALIGNMENT,
             queue_depth: 1,
         },
         &AtomicBool::new(false),
@@ -116,7 +126,12 @@ fn transfer(fail_at: Option<u64>) -> io::Result<u64> {
     );
 
     let end = fail_at.unwrap_or(CAPACITY as u64);
-    assert_eq!(written, end);
+    let completed = if fail_at.is_some() {
+        FINAL_CHUNK
+    } else {
+        CAPACITY
+    };
+    assert_eq!(written, completed as u64);
     assert_eq!(verified, fail_at.is_none().then_some(CAPACITY as u64));
     assert_eq!(target.read_bytes, verified.unwrap_or(0) as usize);
     target.file.rewind().unwrap();
@@ -131,7 +146,14 @@ fn transfer(fail_at: Option<u64>) -> io::Result<u64> {
 
 #[test]
 fn write_error_after_one_zero_fill_chunk_stops_before_verification() {
-    let error = transfer(Some((2 * CHUNK) as u64)).unwrap_err();
+    let error = transfer(Some(FINAL_CHUNK as u64)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    assert_eq!(error.to_string(), WRITE_ERROR);
+}
+
+#[test]
+fn aligned_short_write_in_final_zero_fill_chunk_propagates_storage_full() {
+    let error = transfer(Some((FINAL_CHUNK + ALIGNMENT) as u64)).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::StorageFull);
     assert_eq!(error.to_string(), WRITE_ERROR);
 }
