@@ -293,7 +293,7 @@ fn pump(
     })
 }
 
-/// Write to an already authorized target, sync, then verify the entire transfer.
+/// Write to an already authorized target, flush, sync, then verify the entire transfer.
 /// Returns the image length excluding padding. Errors can leave a partial image.
 pub fn write_image(
     source: impl Read + Send,
@@ -462,6 +462,7 @@ fn write_and_verify<T: Read + Write + Seek + Send + ?Sized>(
             "source changed since preflight",
         ));
     }
+    retry(cancel, || target.flush())?;
     retry(cancel, || sync(target))?;
     rewind(target, cancel)?;
     let (verified, actual) = pump(
