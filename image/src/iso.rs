@@ -130,7 +130,7 @@ pub struct IsoEntry {
 pub fn validate_iso_volume<R: Read + Seek>(source: &mut R) -> io::Result<()> {
     crate::transfer::with_position(source, |source| {
         let (volume, root) = parse_volume(source)?;
-        let records = parse_directory_records(source, &root, volume, true)?;
+        let records = directory_records(source, &root, volume, RecordLayout::RawCopy, None)?;
         for (index, (entry, flags)) in records.iter().enumerate() {
             if flags & 0x80 != 0
                 && (entry.is_dir
@@ -200,7 +200,8 @@ pub(crate) fn boot_with_install<R: Read + Seek>(source: &mut R) -> io::Result<Is
     let sources = unique_entry(parse_directory(source, &root, volume)?, "SOURCES", false)?
         .ok_or_else(|| invalid("missing SOURCES directory"))?;
     let mut boot = None;
-    for (entry, flags) in parse_directory_records(source, &sources, volume, true)? {
+    for (entry, flags) in parse_directory_records(source, &sources, volume, RecordLayout::Sections)?
+    {
         let name = entry.name.strip_suffix(";1").unwrap_or(&entry.name);
         if name.eq_ignore_ascii_case("BOOT.WIM") {
             if name != "BOOT.WIM"
@@ -334,7 +335,8 @@ pub fn find_windows_install_wim_extents<R: Read + Seek>(
         else {
             return Ok(None);
         };
-        let records = parse_directory_records(source, &directory, volume_size, true)?;
+        let records =
+            parse_directory_records(source, &directory, volume_size, RecordLayout::Sections)?;
         install_wim_extents(records, volume_size)
     })();
     source.seek(SeekFrom::Start(position))?;
@@ -566,7 +568,14 @@ fn both16(field: &[u8]) -> io::Result<u16> {
     Ok(little)
 }
 
-fn parse_record(record: &[u8], volume_size: u64, allow_multi_extent: bool) -> io::Result<IsoEntry> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordLayout {
+    Contiguous,
+    Sections,
+    RawCopy,
+}
+
+fn parse_record(record: &[u8], volume_size: u64, layout: RecordLayout) -> io::Result<IsoEntry> {
     if record.len() < 34 || !record.len().is_multiple_of(2) {
         return Err(invalid("invalid ISO directory record length"));
     }
@@ -575,16 +584,28 @@ fn parse_record(record: &[u8], volume_size: u64, allow_multi_extent: bool) -> io
     if name_len == 0 || name_end + usize::from(name_len.is_multiple_of(2)) > record.len() {
         return Err(invalid("invalid ISO identifier length"));
     }
-    if (!allow_multi_extent && record[25] & 0x80 != 0)
-        || record[26] != 0
-        || record[27] != 0
+    if (layout == RecordLayout::Contiguous && record[25] & 0x80 != 0)
         || both16(&record[28..32])? != 1
     {
         return Err(invalid("unsupported ISO directory record"));
     }
     let offset_bytes = (u64::from(both32(&record[2..10])?) + u64::from(record[1])) * SECTOR;
     let size_bytes = u64::from(both32(&record[10..18])?);
-    if offset_bytes + size_bytes > volume_size {
+    // Only the raw-copy probe can discard the physical gaps after checking bounds.
+    let gaps = match (record[26], record[27]) {
+        (0, 0) => 0,
+        (unit, gap)
+            if layout == RecordLayout::RawCopy
+                && unit != 0
+                && gap != 0
+                && record[25] & 2 == 0
+                && record[1] == 0 =>
+        {
+            size_bytes.saturating_sub(1) / (u64::from(unit) * SECTOR) * u64::from(gap) * SECTOR
+        }
+        _ => return Err(invalid("unsupported ISO directory record")),
+    };
+    if offset_bytes + size_bytes + gaps > volume_size {
         return Err(invalid("ISO extent exceeds volume"));
     }
     let identifier = &record[33..name_end];
@@ -634,7 +655,7 @@ fn parse_volume<R: Read + Seek>(source: &mut R) -> io::Result<(u64, IsoEntry)> {
     if root[0] != 34 || root[32] != 1 || root[33] != 0 {
         return Err(invalid("invalid ISO root record"));
     }
-    let root = parse_record(root, volume_size, false)?;
+    let root = parse_record(root, volume_size, RecordLayout::Contiguous)?;
     if !root.is_dir || root.size_bytes == 0 {
         return Err(invalid("invalid ISO root directory"));
     }
@@ -647,7 +668,7 @@ fn parse_directory<R: Read + Seek>(
     volume_size: u64,
 ) -> io::Result<Vec<IsoEntry>> {
     Ok(
-        parse_directory_records(source, directory, volume_size, false)?
+        parse_directory_records(source, directory, volume_size, RecordLayout::Contiguous)?
             .into_iter()
             .map(|(entry, _)| entry)
             .collect(),
@@ -658,9 +679,9 @@ fn parse_directory_records<R: Read + Seek>(
     source: &mut R,
     directory: &IsoEntry,
     volume_size: u64,
-    allow_multi_extent: bool,
+    layout: RecordLayout,
 ) -> io::Result<Vec<(IsoEntry, u8)>> {
-    directory_records(source, directory, volume_size, allow_multi_extent, None)
+    directory_records(source, directory, volume_size, layout, None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -684,7 +705,7 @@ fn directory_records<R: Read + Seek>(
     source: &mut R,
     directory: &IsoEntry,
     volume_size: u64,
-    allow_multi_extent: bool,
+    layout: RecordLayout,
     tree_parent: Option<DirectoryExtent>,
 ) -> io::Result<Vec<(IsoEntry, u8)>> {
     if !directory.is_dir || directory.size_bytes == 0 {
@@ -720,7 +741,7 @@ fn directory_records<R: Read + Seek>(
             let record = records
                 .get(..usize::from(length))
                 .ok_or_else(|| invalid("truncated ISO directory record"))?;
-            let entry = parse_record(record, volume_size, allow_multi_extent)?;
+            let entry = parse_record(record, volume_size, layout)?;
             if let Some(parent) = tree_parent {
                 let end = 33 + usize::from(record[32]);
                 if record[1] != 0

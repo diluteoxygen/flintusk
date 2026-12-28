@@ -47,6 +47,17 @@ fn distinguishes_partitioned_images_from_plain_installers() {
     disc::add(&mut bytes, 18, b"DATA.BIN;1", 32, 2048, 0);
     check_mode(&bytes, Ok("hybrid\traw-copy"));
 
+    let mut interleaved = bytes.clone();
+    disc::add(&mut interleaved, 18, b"GAPPED.BIN;1", 45, 4096, 0);
+    let name = interleaved
+        .windows(12)
+        .position(|w| w == b"GAPPED.BIN;1")
+        .unwrap();
+    interleaved[name - 7..name - 5].copy_from_slice(&[1, 1]);
+    check_mode(&interleaved, Ok("hybrid\traw-copy"));
+    interleaved[name - 6] = 2;
+    check_mode(&interleaved, Err("ISO extent exceeds volume"));
+
     let mut broken = bytes.clone();
     broken[18 * 2048] = 1;
     check_mode(&broken, Err("invalid ISO directory record length"));
