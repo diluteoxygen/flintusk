@@ -193,13 +193,25 @@ fn has_gpt_marker(source: &mut (impl Read + Seek), source_bytes: u64) -> io::Res
         return Ok(true);
     }
 
-    let Some(backup_offset) = source_bytes.checked_sub(512) else {
-        return Ok(false);
-    };
-    source.seek(SeekFrom::Start(backup_offset))?;
     let mut signature = [0; 8];
-    source.read_exact(&mut signature)?;
-    Ok(&signature == b"EFI PART")
+    for offset in [
+        source_bytes.checked_sub(512),
+        Some(4096),
+        source_bytes.checked_sub(4096),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if source_bytes.saturating_sub(offset) < signature.len() as u64 {
+            continue;
+        }
+        source.seek(SeekFrom::Start(offset))?;
+        source.read_exact(&mut signature)?;
+        if &signature == b"EFI PART" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn padded_size(source_bytes: u64, alignment: u32) -> io::Result<u64> {
@@ -598,6 +610,67 @@ mod tests {
         for (target, alignment) in [(size + 512, 512), (size + 3584, 4096)] {
             let error = FullTargetPlan::new(&mut source, target, alignment).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(source.position(), 7);
+        }
+    }
+
+    fn hybrid_with_spare_sector() -> Vec<u8> {
+        let mut bytes = hybrid();
+        bytes.extend([0; 4096]);
+        bytes
+    }
+
+    #[test]
+    fn unmarked_hybrid_can_grow() {
+        let mut source = Cursor::new(hybrid_with_spare_sector());
+        source.set_position(7);
+        for alignment in [512, 4096] {
+            let plan = FullTargetPlan::new(&mut source, 65536, alignment).unwrap();
+            assert_eq!(plan.zero_fill_bytes(), 65536 - 45056);
+            assert_eq!(source.position(), 7);
+        }
+    }
+
+    fn assert_isolated_gpt_marker(offset: impl FnOnce(usize) -> usize) {
+        let mut bytes = hybrid_with_spare_sector();
+        let offset = offset(bytes.len());
+        bytes[offset..offset + 8].copy_from_slice(b"EFI PART");
+        let size = bytes.len() as u64;
+        let mut source = Cursor::new(bytes);
+        source.set_position(7);
+        for alignment in [512, 4096] {
+            let exact = FullTargetPlan::new(&mut source, size, alignment).unwrap();
+            assert_eq!(exact.zero_fill_bytes(), 0);
+            assert_eq!(source.position(), 7);
+            let error = FullTargetPlan::new(&mut source, 65536, alignment).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), "GPT requires an exact target size");
+            assert_eq!(source.position(), 7);
+        }
+    }
+
+    #[test]
+    fn primary_4k_gpt_marker_alone_forbids_growth() {
+        assert_isolated_gpt_marker(|_| 4096);
+    }
+
+    #[test]
+    fn backup_4k_gpt_marker_alone_forbids_growth() {
+        assert_isolated_gpt_marker(|size| size - 4096);
+    }
+
+    #[test]
+    fn short_source_skips_incomplete_primary_4k_signature() {
+        for size in [4095, 4097, 4103] {
+            let mut bytes = vec![0; size];
+            if size > 4096 {
+                bytes[4096..].copy_from_slice(&b"EFI PART"[..size - 4096]);
+            }
+            let mut source = Cursor::new(bytes);
+            source.set_position(7);
+            let target = (size as u64).next_multiple_of(4096);
+            let plan = FullTargetPlan::new(&mut source, target, 4096).unwrap();
+            assert_eq!(plan.zero_fill_bytes(), target - size as u64);
             assert_eq!(source.position(), 7);
         }
     }
