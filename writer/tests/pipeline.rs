@@ -17,6 +17,8 @@ struct Target {
     read_limit: usize,
     read_sizes: Vec<usize>,
     write_limit: usize,
+    write_attempts: usize,
+    oversized_write_at: Option<u64>,
     interrupt_write: bool,
     disconnect_at: Option<u64>,
     cancel_after_io: Option<(Phase, Arc<AtomicBool>)>,
@@ -50,6 +52,8 @@ impl Target {
             read_limit: usize::MAX,
             read_sizes: Vec::new(),
             write_limit: usize::MAX,
+            write_attempts: 0,
+            oversized_write_at: None,
             interrupt_write: false,
             disconnect_at: None,
             cancel_after_io: None,
@@ -100,12 +104,17 @@ impl Read for Target {
 impl Write for Target {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.io_calls.set(self.io_calls.get() + 1);
+        self.write_attempts += 1;
         self.check_buffer(buf);
         self.synced.set(false);
         if std::mem::take(&mut self.interrupt_write) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        if self.disconnect_at == Some(self.file.stream_position()?) {
+        let offset = self.file.stream_position()?;
+        if self.oversized_write_at == Some(offset) {
+            return Ok(buf.len() + self.alignment);
+        }
+        if self.disconnect_at == Some(offset) {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "disconnected"));
         }
         let count = self.file.write(&buf[..buf.len().min(self.write_limit)])?;
@@ -178,6 +187,36 @@ fn retries_short_writes_and_rejects_zero_writes() {
     target.write_limit = 0;
     let error = target.copy(b"x", Options::default()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+}
+
+#[test]
+fn rejects_oversized_write_count_after_aligned_short_write() {
+    let mut target = Target::new(1024);
+    target.alignment = 512;
+    target.write_limit = 512;
+    target.oversized_write_at = Some(512);
+    let data = [0x55; 1024];
+    let options = Options {
+        alignment: target.alignment,
+        expected_bytes: Some(data.len() as u64),
+        ..Options::default()
+    };
+    let error = write_image(
+        &data[..],
+        &mut target,
+        options,
+        &AtomicBool::new(false),
+        |_| panic!("unexpected progress"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(target.write_attempts, 2);
+    assert!(!target.synced.get());
+    assert!(target.read_sizes.is_empty());
+    target.file.rewind().unwrap();
+    let mut output = Vec::new();
+    target.file.read_to_end(&mut output).unwrap();
+    assert_eq!(output, data[..512]);
 }
 
 #[test]
