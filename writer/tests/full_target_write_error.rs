@@ -29,10 +29,12 @@ fn hybrid() -> Vec<u8> {
     image
 }
 
+#[derive(Clone, Copy)]
 enum WriteMode {
     Normal,
     Fail,
     FailAfterShortWrite,
+    ZeroAfterShortWrite,
     Recover,
 }
 
@@ -40,7 +42,7 @@ struct Target {
     file: File,
     device: Device,
     fail_at: Option<u64>,
-    short_write: bool,
+    mode: WriteMode,
     final_writes: Vec<(u64, usize)>,
     read_bytes: usize,
 }
@@ -61,12 +63,16 @@ impl Write for Target {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         let position = self.file.stream_position()?;
         if position >= FINAL_CHUNK as u64 {
+            assert!(self.final_writes.len() < 2, "unexpected third final write");
             self.final_writes.push((position, buffer.len()));
         }
         if self.fail_at == Some(position) {
+            if matches!(self.mode, WriteMode::ZeroAfterShortWrite) {
+                return Ok(0);
+            }
             return Err(io::Error::new(io::ErrorKind::StorageFull, WRITE_ERROR));
         }
-        if self.short_write && position == FINAL_CHUNK as u64 {
+        if position == FINAL_CHUNK as u64 && !matches!(self.mode, WriteMode::Normal) {
             assert_eq!(buffer.len(), CHUNK);
             self.file.write_all(&buffer[..ALIGNMENT])?;
             return Ok(ALIGNMENT);
@@ -98,7 +104,9 @@ impl RawDevice for Target {
 fn transfer(mode: WriteMode) -> io::Result<u64> {
     let fail_at = match mode {
         WriteMode::Fail => Some(FINAL_CHUNK as u64),
-        WriteMode::FailAfterShortWrite => Some((FINAL_CHUNK + ALIGNMENT) as u64),
+        WriteMode::FailAfterShortWrite | WriteMode::ZeroAfterShortWrite => {
+            Some((FINAL_CHUNK + ALIGNMENT) as u64)
+        }
         WriteMode::Normal | WriteMode::Recover => None,
     };
     let image = hybrid();
@@ -117,7 +125,7 @@ fn transfer(mode: WriteMode) -> io::Result<u64> {
             unavailable: None,
         },
         fail_at,
-        short_write: matches!(mode, WriteMode::FailAfterShortWrite | WriteMode::Recover),
+        mode,
         final_writes: Vec::new(),
         read_bytes: 0,
     };
@@ -142,7 +150,7 @@ fn transfer(mode: WriteMode) -> io::Result<u64> {
         },
     );
 
-    if matches!(mode, WriteMode::Recover) {
+    if matches!(mode, WriteMode::Recover | WriteMode::ZeroAfterShortWrite) {
         assert_eq!(
             target.final_writes,
             [
@@ -182,6 +190,12 @@ fn aligned_short_write_in_final_zero_fill_chunk_propagates_storage_full() {
     let error = transfer(WriteMode::FailAfterShortWrite).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::StorageFull);
     assert_eq!(error.to_string(), WRITE_ERROR);
+}
+
+#[test]
+fn aligned_short_write_in_final_zero_fill_chunk_stops_on_zero_write() {
+    let error = transfer(WriteMode::ZeroAfterShortWrite).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WriteZero);
 }
 
 #[test]
