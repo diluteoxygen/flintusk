@@ -13,9 +13,10 @@ use std::{
 #[cfg(any(target_os = "linux", windows))]
 mod flash;
 mod media;
+mod mode;
 
 fn usage() -> String {
-    let text = media::usage();
+    let text = media::usage() + "flintusk mode <iso>\n";
     #[cfg(any(target_os = "linux", windows))]
     let text = {
         let mut text = text + "flintusk flash <raw-image> <device-id> (destructive, interactive)\n";
@@ -67,6 +68,7 @@ fn main() -> ExitCode {
         },
         #[cfg(any(target_os = "linux", windows))]
         [command, path, id] if command == "flash" => flash::run(Path::new(path), id),
+        [command, path] if command == "mode" => mode::run(Path::new(path)),
         [command, path] if command == "size" => match RawImage::inspect(Path::new(path)) {
             Ok(image) => writeln!(io::stdout(), "{}", image.size_bytes),
             Err(error) => {
