@@ -161,10 +161,10 @@ fn collect_devices(
                     .partitions
                     .iter()
                     .filter_map(|node| blocks.get(node))
-                    .filter_map(|(props, _, _)| property::<&str>(props, "IdLabel").ok())
-                    .filter(|label| !label.trim().is_empty());
+                    .map(|(props, _, _)| property::<&str>(props, "IdLabel"))
+                    .filter(|label| !matches!(label, Ok(value) if value.trim().is_empty()));
                 match (candidates.next(), candidates.next()) {
-                    (Some(sole), None) => sole,
+                    (Some(Ok(sole)), None) => sole,
                     _ => model.trim(),
                 }
             }

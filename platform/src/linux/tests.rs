@@ -99,6 +99,30 @@ fn disk_label_takes_precedence() {
 }
 
 #[test]
+fn missing_partition_label_uses_model() {
+    let mut objects = snapshot_with_labels("", &["BACKUP", ""]);
+    let block = objects
+        .get_mut(&ObjectPath::try_from("/sdb2").unwrap())
+        .unwrap()
+        .get_mut(BLOCK)
+        .unwrap();
+    block.remove("IdLabel");
+    assert_eq!(listed_device(&objects, &["sdb1", "sdb2"]).label, "Flash");
+}
+
+#[test]
+fn wrong_type_partition_label_uses_model() {
+    let mut objects = snapshot_with_labels("", &["BACKUP", ""]);
+    let block = objects
+        .get_mut(&ObjectPath::try_from("/sdb2").unwrap())
+        .unwrap()
+        .get_mut(BLOCK)
+        .unwrap();
+    block.insert("IdLabel".into(), true.into());
+    assert_eq!(listed_device(&objects, &["sdb1", "sdb2"]).label, "Flash");
+}
+
+#[test]
 fn ambiguous_partition_labels_use_model() {
     for second in ["BACKUP", "OTHER"] {
         let objects = snapshot_with_labels("", &["BACKUP", second]);
