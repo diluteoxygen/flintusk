@@ -76,8 +76,9 @@ fn inspect_with(
         }
         if entry.path().join("partition").try_exists()? {
             let index = fs::read_to_string(entry.path().join("partition"))?;
-            let index = index.trim_end().parse::<u32>().map_err(|_| invalid())?;
-            if index == 0 || !indices.insert(index) {
+            let value = index.trim_end();
+            let index = value.parse::<u32>().map_err(|_| invalid())?;
+            if index == 0 || value != index.to_string() || !indices.insert(index) {
                 return Err(invalid());
             }
             status
@@ -160,7 +161,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn partition_indices_must_be_unique() -> io::Result<()> {
+    fn partition_indices_must_be_canonical_and_unique() -> io::Result<()> {
         let fixture = tempfile::tempdir()?;
         let root = fixture.path();
         let disk = root.join("class/block/sdb");
@@ -171,7 +172,6 @@ mod tests {
             let part = disk.join(name);
             fs::create_dir_all(part.join("holders"))?;
             fs::write(part.join("dev"), dev)?;
-            fs::write(part.join("partition"), "1\n")?;
         }
         fs::create_dir(root.join("self"))?;
         fs::write(
@@ -180,6 +180,17 @@ mod tests {
         )?;
         fs::write(root.join("swaps"), "Filename Type Size Used Priority\n")?;
         let read = || inspect_with(root, root, "sdb", |_, _| Err(invalid()));
+        fs::write(disk.join("sdb2/partition"), "2\n")?;
+        for index in ["+1\n", "01\n"] {
+            fs::write(disk.join("sdb1/partition"), index)?;
+            assert!(
+                matches!(read(), Err(error) if error.kind() == io::ErrorKind::InvalidData),
+                "accepted partition index {index:?}"
+            );
+        }
+
+        fs::write(disk.join("sdb1/partition"), "1\n")?;
+        fs::write(disk.join("sdb2/partition"), "1\n")?;
         assert!(matches!(read(), Err(error) if error.kind() == io::ErrorKind::InvalidData));
 
         fs::write(disk.join("sdb2/partition"), "2\n")?;
