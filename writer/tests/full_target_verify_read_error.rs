@@ -13,6 +13,7 @@ use flintusk_writer::{FullTargetPlan, Options, Phase, write_image};
 const CHUNK: usize = 4 * 1024 * 1024;
 const CAPACITY: usize = 3 * CHUNK;
 const READ_ERROR: &str = "verification read denied at offset 8388608";
+const FINAL_ERROR: &str = "verification read interrupted on attempt 65";
 
 fn hybrid() -> Vec<u8> {
     let mut image = disc::iso(b"install", false);
@@ -31,6 +32,7 @@ fn hybrid() -> Vec<u8> {
 enum ReadFault {
     None,
     Denied,
+    PersistentInterrupted,
     Interrupted { corrupt_last_byte: bool },
 }
 
@@ -58,13 +60,26 @@ impl Read for Target<'_> {
                     self.read_errors += 1;
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, READ_ERROR));
                 }
-                ReadFault::Interrupted { .. } if self.read_bytes == 2 * CHUNK => {
+                ReadFault::Interrupted { .. } | ReadFault::PersistentInterrupted
+                    if self.read_bytes == 2 * CHUNK =>
+                {
                     assert_eq!(buffer.len(), CHUNK);
                     buffer = &mut buffer[..4096];
                 }
-                ReadFault::Interrupted { .. } => {
+                ReadFault::Interrupted { .. } | ReadFault::PersistentInterrupted => {
                     assert_eq!(offset, (2 * CHUNK + 4096) as u64);
                     assert_eq!(buffer.len(), CHUNK - 4096);
+                    if matches!(self.fault, ReadFault::PersistentInterrupted) {
+                        self.read_errors += 1;
+                        assert!(
+                            self.read_errors <= 65,
+                            "verification retried past the limit"
+                        );
+                        if self.read_errors == 65 {
+                            return Err(io::Error::new(io::ErrorKind::Interrupted, FINAL_ERROR));
+                        }
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
                     if self.read_errors == 0 {
                         self.read_errors += 1;
                         return Err(io::ErrorKind::Interrupted.into());
@@ -128,6 +143,13 @@ fn tail_read_error_stops_verification_and_allows_retry() {
     for fault in [ReadFault::Denied, ReadFault::None] {
         verify(&mut file, fault);
     }
+}
+
+#[test]
+fn persistent_interruptions_after_short_tail_read_stop_verification_and_allow_retry() {
+    let mut file = tempfile::tempfile().unwrap();
+    verify(&mut file, ReadFault::PersistentInterrupted);
+    verify(&mut file, ReadFault::None);
 }
 
 #[test]
@@ -199,7 +221,14 @@ fn verify(file: &mut File, fault: ReadFault) {
     assert_eq!(target.written, CAPACITY);
     assert_eq!(target.flushes, 1);
     assert_eq!(target.syncs.get(), 1);
-    if matches!(fault, ReadFault::Denied) {
+    if matches!(fault, ReadFault::PersistentInterrupted) {
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(error.to_string(), FINAL_ERROR);
+        assert_eq!(target.read_errors, 65);
+        assert_eq!(target.read_bytes, 2 * CHUNK + 4096);
+        assert_eq!(verified, progress[..2]);
+    } else if matches!(fault, ReadFault::Denied) {
         let error = result.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(error.to_string(), READ_ERROR);
