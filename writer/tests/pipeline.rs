@@ -603,7 +603,8 @@ fn interrupted_rewind_after_sync_retries_and_verifies() {
 fn persistent_rewind_interruption_stops_after_65_attempts() {
     let data = b"abc";
     let mut target = Target::new(data.len() as u64);
-    target.rewind_interruptions = usize::MAX;
+    target.rewind_interruptions = 65;
+    target.fail_rewind = true;
     let error = verification_failure(&mut target, data, &AtomicBool::new(false));
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     assert_eq!(target.rewind_attempts, 65);
