@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "flintusk"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flintusk-core",
  "flintusk-image",
@@ -421,11 +421,11 @@ dependencies = [
 
 [[package]]
 name = "flintusk-core"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "flintusk-image"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bzip2",
  "crc32fast",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "flintusk-platform"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "flintusk-core",
@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "flintusk-writer"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "flintusk-core",
