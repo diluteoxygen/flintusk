@@ -62,6 +62,18 @@ fn answer(input: &mut impl BufRead, out: &mut impl Write, prompt: &str) -> io::R
     Ok(line)
 }
 
+fn write_warning(out: &mut impl Write, source: u64, target: u64) -> io::Result<()> {
+    write!(
+        out,
+        "The entire target will be erased. Source: {source} bytes. Target: {target} bytes."
+    )?;
+    if target > source {
+        let remaining = target - source;
+        write!(out, " The remaining {remaining} bytes will be zero-filled.")?;
+    }
+    writeln!(out)
+}
+
 pub fn run(path: &Path, id: &OsStr) -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut out = io::stderr().lock();
@@ -72,12 +84,9 @@ pub fn run(path: &Path, id: &OsStr) -> io::Result<()> {
     let prepared = Prepared::new(path, id, &CANCEL)?;
     let bytes = prepared.bytes();
     let physical = prepared.device().size_bytes;
-    writeln!(out, "Source: {path:?} ({bytes} bytes)")?;
+    writeln!(out, "Source: {path:?}")?;
     writeln!(out, "Target: {}", device_line(prepared.device()))?;
-    writeln!(
-        out,
-        "This will destroy data and write {physical} bytes including padding."
-    )?;
+    write_warning(&mut out, bytes, physical)?;
     writeln!(
         out,
         "Blank line cancels. Ctrl+C during transfer may leave an incomplete target."
@@ -105,6 +114,31 @@ pub fn run(path: &Path, id: &OsStr) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warns_of_full_erasure_and_counts_zero_filled_bytes() {
+        for (source, target, expected) in [
+            (
+                4096,
+                4096,
+                "The entire target will be erased. Source: 4096 bytes. Target: 4096 bytes.\n",
+            ),
+            (
+                3584,
+                4096,
+                "The entire target will be erased. Source: 3584 bytes. Target: 4096 bytes. The remaining 512 bytes will be zero-filled.\n",
+            ),
+            (
+                40_960,
+                4_198_400,
+                "The entire target will be erased. Source: 40960 bytes. Target: 4198400 bytes. The remaining 4157440 bytes will be zero-filled.\n",
+            ),
+        ] {
+            let mut out = Vec::new();
+            write_warning(&mut out, source, target).unwrap();
+            assert_eq!(out, expected.as_bytes());
+        }
+    }
 
     #[test]
     fn refuses_unterminated_oversized_or_control_answers() {
