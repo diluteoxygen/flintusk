@@ -27,10 +27,17 @@ fn hybrid() -> Vec<u8> {
     image
 }
 
+#[derive(Clone, Copy)]
+enum Flush {
+    StorageFull,
+    Interrupted,
+    Success,
+}
+
 struct Target<'a> {
     file: &'a mut File,
     device: Device,
-    fail_flush: bool,
+    flush: Flush,
     written: usize,
     flushes: usize,
     syncs: Cell<usize>,
@@ -57,10 +64,17 @@ impl Write for Target<'_> {
     fn flush(&mut self) -> io::Result<()> {
         assert_eq!(self.written, CAPACITY);
         self.flushes += 1;
-        if self.fail_flush {
-            return Err(io::Error::new(io::ErrorKind::StorageFull, FLUSH_ERROR));
+        match self.flush {
+            Flush::StorageFull => Err(io::Error::new(io::ErrorKind::StorageFull, FLUSH_ERROR)),
+            Flush::Interrupted => {
+                assert!(self.flushes <= 65, "excess flush retries");
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    format!("injected flush interruption {}", self.flushes),
+                ))
+            }
+            Flush::Success => self.file.flush(),
         }
-        self.file.flush()
     }
 }
 
@@ -84,10 +98,29 @@ impl RawDevice for Target<'_> {
 
 #[test]
 fn flush_error_after_zero_fill_stops_verification_and_allows_retry() {
+    check_flush_failure(
+        Flush::StorageFull,
+        1,
+        io::ErrorKind::StorageFull,
+        FLUSH_ERROR,
+    );
+}
+
+#[test]
+fn interrupted_flush_after_zero_fill_exhausts_retries_and_allows_retry() {
+    check_flush_failure(
+        Flush::Interrupted,
+        65,
+        io::ErrorKind::Interrupted,
+        "injected flush interruption 65",
+    );
+}
+
+fn check_flush_failure(failure: Flush, attempts: usize, kind: io::ErrorKind, message: &str) {
     let image = hybrid();
     let capacity = CAPACITY as u64;
     let mut file = tempfile::tempfile().unwrap();
-    for fail_flush in [true, false] {
+    for flush in [failure, Flush::Success] {
         file.rewind().unwrap();
         file.write_all(&vec![0xa5; CAPACITY]).unwrap();
         let mut source = Cursor::new(&image);
@@ -104,7 +137,7 @@ fn flush_error_after_zero_fill_stops_verification_and_allows_retry() {
                 mounted: false,
                 unavailable: None,
             },
-            fail_flush,
+            flush,
             written: 0,
             flushes: 0,
             syncs: Cell::new(0),
@@ -134,20 +167,21 @@ fn flush_error_after_zero_fill_stops_verification_and_allows_retry() {
         let progress = [CHUNK as u64, (2 * CHUNK) as u64, capacity];
         assert_eq!(written, progress);
         assert_eq!(target.written, CAPACITY);
-        assert_eq!(target.flushes, 1);
-        if fail_flush {
-            assert_eq!(target.syncs.get(), 0);
-            let error = result.unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::StorageFull);
-            assert_eq!(error.to_string(), FLUSH_ERROR);
-            assert_eq!(target.reads, 0);
-            assert!(verified.is_empty());
-        } else {
+        if matches!(flush, Flush::Success) {
+            assert_eq!(target.flushes, 1);
             assert_eq!(result.unwrap(), capacity);
             assert_eq!(target.syncs.get(), 1);
             assert!(target.reads > 0);
             assert_eq!(verified, progress);
             assert_eq!(target.read_bytes, CAPACITY);
+        } else {
+            assert_eq!(target.flushes, attempts);
+            assert_eq!(target.syncs.get(), 0);
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.to_string(), message);
+            assert_eq!(target.reads, 0);
+            assert!(verified.is_empty());
         }
 
         file.rewind().unwrap();
