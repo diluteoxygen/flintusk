@@ -2,16 +2,16 @@ use flintusk_image::{
     InstallMode, IsoLayout, detect_iso, open_media_source, recommend_install_mode,
     validate_iso_volume,
 };
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 
-pub fn run(path: &Path) -> io::Result<()> {
+pub fn classify(path: &Path) -> io::Result<String> {
     let mut source = open_media_source(path)?;
-    let mode = match detect_iso(&mut source)? {
+    match detect_iso(&mut source)? {
         IsoLayout::Hybrid => {
             // Partition bounds alone do not validate the declared ISO volume and root.
             validate_iso_volume(&mut source)?;
-            "hybrid\traw-copy"
+            Ok("hybrid\traw-copy".into())
         }
         IsoLayout::Plain => {
             let install = recommend_install_mode(&mut source).map_err(|error| {
@@ -21,16 +21,13 @@ pub fn run(path: &Path) -> io::Result<()> {
                 )
             })?;
             if let InstallMode::Split(limit) = install {
-                return writeln!(io::stdout(), "plain\twindows-extract\t--split {limit}");
+                return Ok(format!("plain\twindows-extract\t--split {limit}"));
             }
-            "plain\twindows-extract"
+            Ok("plain\twindows-extract".into())
         }
-        IsoLayout::NotIso => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected an ISO9660 image",
-            ));
-        }
-    };
-    writeln!(io::stdout(), "{mode}")
+        IsoLayout::NotIso => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected an ISO9660 image",
+        )),
+    }
 }
