@@ -71,6 +71,39 @@ mod replies {
         observer.try_lock().unwrap();
     }
 
+    fn assert_invalid_fd_reply(body: &[u8], count: usize) -> io::Result<()> {
+        let mut observers = Vec::new();
+        let mut descriptors = Vec::new();
+        for _ in 0..count {
+            let fixture = tempfile::NamedTempFile::new()?;
+            fixture.as_file().lock()?;
+            observers.push(fixture.reopen()?);
+            descriptors.push(std::os::fd::OwnedFd::from(fixture.into_file()).into());
+        }
+        // SAFETY: both fixtures start with a complete zero index in either
+        // byte order, and descriptor zero is present. Only the trailing bytes
+        // or the extra descriptor violate the expected reply shape.
+        let message = unsafe { reply().build_raw_body(body, "h", descriptors) }.unwrap();
+        assert_eq!(
+            decode_open_reply(message).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        for observer in observers {
+            observer.try_lock()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_trailing_bytes_after_fd_index() -> io::Result<()> {
+        assert_invalid_fd_reply(&[0; 8], 1)
+    }
+
+    #[test]
+    fn rejects_extra_descriptor_after_fd_index() -> io::Result<()> {
+        assert_invalid_fd_reply(&[0; 4], 2)
+    }
+
     #[test]
     fn rejected_regular_file_closes_without_writes() -> io::Result<()> {
         let (message, mut observer) = file_reply()?;
