@@ -207,6 +207,20 @@ fn protective_mbr_with_gpt_is_hybrid() {
 }
 
 #[test]
+fn gpt_signature_requires_protective_mbr_entry() {
+    let mut bytes = gpt_iso();
+    bytes[450] = 0x17;
+    let mut corrupt = bytes.clone();
+    corrupt[512 + 16] ^= 1;
+    for image in [bytes, corrupt] {
+        assert_eq!(
+            detect_iso(&mut file(&image)).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+}
+
+#[test]
 fn corrupt_gpt_is_invalid() {
     use std::io::ErrorKind::InvalidData;
     let valid = gpt_iso();
