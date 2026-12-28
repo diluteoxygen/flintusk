@@ -1,6 +1,7 @@
 #[path = "../../image/tests/support/iso.rs"]
 mod disc;
 
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,11 +49,17 @@ struct Target<'a> {
     fail_at: Option<u64>,
     mode: WriteMode,
     final_writes: Vec<(u64, usize)>,
+    flushes: usize,
+    syncs: Cell<usize>,
+    reads: usize,
     read_bytes: usize,
 }
 
 impl Read for Target<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.reads += 1;
+        assert_eq!(self.flushes, 1);
+        assert_eq!(self.syncs.get(), 1);
         assert!(
             self.fail_at.is_none() && !self.cancel.load(Ordering::Relaxed),
             "verification started after a write error"
@@ -104,6 +111,7 @@ impl Write for Target<'_> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.flushes += 1;
         self.file.flush()
     }
 }
@@ -120,6 +128,7 @@ impl RawDevice for Target<'_> {
     }
 
     fn sync_all(&self) -> io::Result<()> {
+        self.syncs.set(self.syncs.get() + 1);
         self.file.sync_all()
     }
 }
@@ -156,6 +165,9 @@ fn transfer(mode: WriteMode) -> io::Result<u64> {
         fail_at,
         mode,
         final_writes: Vec::new(),
+        flushes: 0,
+        syncs: Cell::new(0),
+        reads: 0,
         read_bytes: 0,
     };
     target.file.write_all(&vec![PREFILL; CAPACITY]).unwrap();
@@ -208,10 +220,15 @@ fn transfer(mode: WriteMode) -> io::Result<u64> {
     if end < CAPACITY as u64 {
         assert_eq!(written, progress[..2]);
         assert!(verified.is_empty());
+        assert_eq!(target.flushes, 0);
+        assert_eq!(target.syncs.get(), 0);
+        assert_eq!(target.reads, 0);
         assert_eq!(target.read_bytes, 0);
     } else {
         assert_eq!(written, progress);
         assert_eq!(verified, progress);
+        assert_eq!(target.flushes, 1);
+        assert_eq!(target.syncs.get(), 1);
         assert_eq!(target.read_bytes, CAPACITY);
     }
     target.file.rewind().unwrap();
