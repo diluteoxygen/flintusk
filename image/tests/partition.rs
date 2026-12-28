@@ -131,11 +131,19 @@ fn assert_gpt(sectors: u64) {
     assert_eq!(&primary_array[40..48], &(sectors - 34).to_le_bytes());
     assert!(primary_array[48..].iter().all(|&byte| byte == 0));
 
-    for (current, alternate, table, entries) in [
-        (1, sectors - 1, 2, &primary_array),
-        (sectors - 1, 1, sectors - 33, &backup_array),
+    assert_gpt_headers(
+        sectors,
+        read_at(&mut file, 1),
+        read_at(&mut file, sectors - 1),
+        &primary_array,
+    );
+}
+
+fn assert_gpt_headers(sectors: u64, primary: [u8; 512], backup: [u8; 512], entries: &[u8]) {
+    for (mut header, current, alternate, table) in [
+        (primary, 1, sectors - 1, 2),
+        (backup, sectors - 1, 1, sectors - 33),
     ] {
-        let mut header = read_at::<512>(&mut file, current);
         assert_eq!(&header[..8], b"EFI PART");
         assert_eq!(&header[8..12], &0x0001_0000u32.to_le_bytes());
         assert_eq!(&header[12..16], &92u32.to_le_bytes());
@@ -213,6 +221,29 @@ fn gpt_rejects_both_zero_guids() {
             .kind(),
         ErrorKind::InvalidInput
     );
+}
+
+#[test]
+fn gpt_protective_mbr_saturation_boundary() {
+    use flintusk_image::build_gpt;
+
+    let limit = u64::from(u32::MAX);
+    for sectors in [limit, limit + 1, limit + 2] {
+        let layout = build_gpt(sectors * SECTOR, DISK_GUID, PARTITION_GUID).unwrap();
+        let length = u32::from_le_bytes(layout.protective_mbr[458..462].try_into().unwrap());
+        assert_eq!(
+            u64::from(length),
+            (sectors - 1).min(limit),
+            "{sectors} sectors"
+        );
+        assert_eq!(layout.backup_array_lba, sectors - 33);
+        assert_gpt_headers(
+            sectors,
+            layout.primary_header,
+            layout.backup_header,
+            &layout.partition_array,
+        );
+    }
 }
 
 #[test]
