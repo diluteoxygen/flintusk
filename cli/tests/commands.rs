@@ -431,6 +431,30 @@ mod media {
         assert_eq!(fs::read_dir(dir).unwrap().count(), 3);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn mode_reports_broken_stdout_without_source_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("input.iso");
+        fs::write(&source, disc::iso(&fixture::wim(&[(2, 10)]), false)).unwrap();
+
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let result = Command::new(env!("CARGO_BIN_EXE_flintusk"))
+            .arg("mode")
+            .arg(&source)
+            .stdout(writer)
+            .output()
+            .unwrap();
+
+        assert_eq!(result.status.code(), Some(1));
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+        assert!(stderr.starts_with("flintusk: "), "{stderr:?}");
+        assert!(stderr.contains("Broken pipe"), "{stderr:?}");
+        assert!(!stderr.contains("input.iso"), "{stderr:?}");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn broken_pipes_preserve_publication_status() {

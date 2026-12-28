@@ -83,10 +83,10 @@ fn main() -> ExitCode {
         [command, path, id] if command == "flash" => flash::run(Path::new(path), id),
         [command, path] if command == "mode" => {
             let path = Path::new(path);
-            if let Err(error) = mode::run(path) {
-                return source_error(path, error);
+            match mode::classify(path) {
+                Ok(mode) => writeln!(io::stdout(), "{mode}"),
+                Err(error) => return source_error(path, error),
             }
-            Ok(())
         }
         [command, path] if command == "size" => match RawImage::inspect(Path::new(path)) {
             Ok(image) => writeln!(io::stdout(), "{}", image.size_bytes),
