@@ -44,15 +44,7 @@ impl FullTargetPlan {
             io::Error::new(ErrorKind::InvalidInput, "image exceeds target capacity")
         })?;
         if zero_fill_bytes != 0 {
-            source.rewind()?;
-            let mut header = [0; 520];
-            let length = source_bytes.min(header.len() as u64) as usize;
-            source.read_exact(&mut header[..length])?;
-            if &header[512..] == b"EFI PART"
-                || header[446..510]
-                    .chunks_exact(16)
-                    .any(|entry| entry[4] == 0xee)
-            {
+            if has_gpt_marker(source, source_bytes)? {
                 return Err(io::Error::new(
                     ErrorKind::InvalidInput,
                     "GPT requires an exact target size",
@@ -87,6 +79,28 @@ impl FullTargetPlan {
     pub fn target_bytes(&self) -> u64 {
         self.target_bytes
     }
+}
+
+fn has_gpt_marker(source: &mut (impl Read + Seek), source_bytes: u64) -> io::Result<bool> {
+    source.rewind()?;
+    let mut header = [0; 520];
+    let length = source_bytes.min(header.len() as u64) as usize;
+    source.read_exact(&mut header[..length])?;
+    if &header[512..] == b"EFI PART"
+        || header[446..510]
+            .chunks_exact(16)
+            .any(|entry| entry[4] == 0xee)
+    {
+        return Ok(true);
+    }
+
+    let Some(backup_offset) = source_bytes.checked_sub(512) else {
+        return Ok(false);
+    };
+    source.seek(SeekFrom::Start(backup_offset))?;
+    let mut signature = [0; 8];
+    source.read_exact(&mut signature)?;
+    Ok(&signature == b"EFI PART")
 }
 
 fn padded_size(source_bytes: u64, alignment: u32) -> io::Result<u64> {
@@ -167,8 +181,7 @@ mod tests {
         assert!(FullTargetPlan::new(&mut Cursor::new(bytes), 65536, 512).is_err());
     }
 
-    #[test]
-    fn gpt_hybrid_requires_exact_capacity_even_for_padding() {
+    fn gpt_hybrid() -> Vec<u8> {
         let size = 2 * 1024 * 1024 + 512;
         let gpt = build_gpt(size as u64, [1; 16], [2; 16]).unwrap();
         let mut bytes = hybrid();
@@ -178,13 +191,44 @@ mod tests {
         bytes[1024..34 * 512].copy_from_slice(&gpt.partition_array);
         bytes[size - 33 * 512..size - 512].copy_from_slice(&gpt.partition_array);
         bytes[size - 512..].copy_from_slice(&gpt.backup_header);
-        let mut source = Cursor::new(bytes);
+        bytes
+    }
+
+    #[test]
+    fn gpt_hybrid_requires_exact_capacity_even_for_padding() {
+        let mut source = Cursor::new(gpt_hybrid());
         assert_eq!(detect_iso(&mut source).unwrap(), IsoLayout::Hybrid);
-        let size = size as u64;
+        let size = source.get_ref().len() as u64;
         assert!(FullTargetPlan::new(&mut source, size, 512).is_ok());
         assert!(FullTargetPlan::new(&mut source, size - 512, 512).is_err());
         assert!(FullTargetPlan::new(&mut source, size + 512, 512).is_err());
         assert!(FullTargetPlan::new(&mut source, size + 3584, 4096).is_err());
+    }
+
+    #[test]
+    fn backup_gpt_alone_forbids_growth_and_padding() {
+        let mut bytes = gpt_hybrid();
+        bytes[..512].copy_from_slice(&hybrid()[..512]);
+        bytes[512..520].fill(0);
+        let size = bytes.len() as u64;
+        let mut source = Cursor::new(bytes);
+        source.set_position(7);
+        assert!(FullTargetPlan::new(&mut source, size, 512).is_ok());
+        assert_eq!(source.position(), 7);
+        for (target, alignment) in [(size + 512, 512), (size + 3584, 4096)] {
+            let error = FullTargetPlan::new(&mut source, target, alignment).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(source.position(), 7);
+        }
+    }
+
+    #[test]
+    fn short_source_can_be_padded() {
+        let mut source = Cursor::new([0; 511]);
+        source.set_position(7);
+        let plan = FullTargetPlan::new(&mut source, 512, 512).unwrap();
+        assert_eq!(plan.zero_fill_bytes(), 1);
+        assert_eq!(source.position(), 7);
     }
 
     #[test]
