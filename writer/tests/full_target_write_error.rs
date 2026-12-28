@@ -3,7 +3,7 @@ mod disc;
 
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use flintusk_core::Device;
 use flintusk_platform::RawDevice;
@@ -36,10 +36,12 @@ enum WriteMode {
     FailAfterShortWrite,
     ZeroAfterShortWrite,
     InterruptAfterShortWrite,
+    CancelOnInterrupt,
     Recover,
 }
 
-struct Target {
+struct Target<'a> {
+    cancel: &'a AtomicBool,
     file: File,
     device: Device,
     fail_at: Option<u64>,
@@ -48,10 +50,10 @@ struct Target {
     read_bytes: usize,
 }
 
-impl Read for Target {
+impl Read for Target<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         assert!(
-            self.fail_at.is_none(),
+            self.fail_at.is_none() && !self.cancel.load(Ordering::Relaxed),
             "verification started after a write error"
         );
         let count = self.file.read(buffer)?;
@@ -60,7 +62,7 @@ impl Read for Target {
     }
 }
 
-impl Write for Target {
+impl Write for Target<'_> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         let position = self.file.stream_position()?;
         if position >= FINAL_CHUNK as u64 {
@@ -71,9 +73,15 @@ impl Write for Target {
             };
             assert!(self.final_writes.len() < limit, "unexpected final write");
             self.final_writes.push((position, buffer.len()));
-            if matches!(self.mode, WriteMode::InterruptAfterShortWrite)
-                && self.final_writes.len() == 2
+            if self.final_writes.len() == 2
+                && matches!(
+                    self.mode,
+                    WriteMode::InterruptAfterShortWrite | WriteMode::CancelOnInterrupt
+                )
             {
+                if matches!(self.mode, WriteMode::CancelOnInterrupt) {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
                 return Err(io::ErrorKind::Interrupted.into());
             }
         }
@@ -96,13 +104,13 @@ impl Write for Target {
     }
 }
 
-impl Seek for Target {
+impl Seek for Target<'_> {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.file.seek(position)
     }
 }
 
-impl RawDevice for Target {
+impl RawDevice for Target<'_> {
     fn device(&self) -> &Device {
         &self.device
     }
@@ -118,13 +126,18 @@ fn transfer(mode: WriteMode) -> io::Result<u64> {
         WriteMode::FailAfterShortWrite | WriteMode::ZeroAfterShortWrite => {
             Some((FINAL_CHUNK + ALIGNMENT) as u64)
         }
-        WriteMode::Normal | WriteMode::Recover | WriteMode::InterruptAfterShortWrite => None,
+        WriteMode::Normal
+        | WriteMode::Recover
+        | WriteMode::InterruptAfterShortWrite
+        | WriteMode::CancelOnInterrupt => None,
     };
     let image = hybrid();
     let mut source = Cursor::new(&image);
     let plan = FullTargetPlan::new(&mut source, CAPACITY as u64, ALIGNMENT as u32).unwrap();
     assert_eq!(plan.zero_fill_bytes(), (2 * CHUNK) as u64);
+    let cancel = AtomicBool::new(false);
     let mut target = Target {
+        cancel: &cancel,
         file: tempfile::tempfile().unwrap(),
         device: Device {
             id: "fixture".into(),
@@ -151,7 +164,7 @@ fn transfer(mode: WriteMode) -> io::Result<u64> {
             alignment: ALIGNMENT,
             queue_depth: 1,
         },
-        &AtomicBool::new(false),
+        &cancel,
         |event| {
             assert_eq!(event.total, Some(CAPACITY as u64));
             match event.phase {
@@ -167,15 +180,22 @@ fn transfer(mode: WriteMode) -> io::Result<u64> {
             target.final_writes,
             [(FINAL_CHUNK as u64, CHUNK), remainder, remainder]
         );
-    } else if matches!(mode, WriteMode::Recover | WriteMode::ZeroAfterShortWrite) {
+    } else if matches!(
+        mode,
+        WriteMode::Recover | WriteMode::ZeroAfterShortWrite | WriteMode::CancelOnInterrupt
+    ) {
         assert_eq!(
             target.final_writes,
             [(FINAL_CHUNK as u64, CHUNK), remainder]
         );
     }
-    let end = fail_at.unwrap_or(CAPACITY as u64);
+    let end = if matches!(mode, WriteMode::CancelOnInterrupt) {
+        remainder.0
+    } else {
+        fail_at.unwrap_or(CAPACITY as u64)
+    };
     let progress = [CHUNK as u64, FINAL_CHUNK as u64, CAPACITY as u64];
-    if fail_at.is_some() {
+    if end < CAPACITY as u64 {
         assert_eq!(written, progress[..2]);
         assert!(verified.is_empty());
         assert_eq!(target.read_bytes, 0);
@@ -225,6 +245,12 @@ fn interrupted_after_aligned_short_write_in_final_zero_fill_chunk_retries_remain
         transfer(WriteMode::InterruptAfterShortWrite).unwrap(),
         CAPACITY as u64
     );
+}
+
+#[test]
+fn cancellation_on_interrupted_final_short_write_stops_before_retry() {
+    let error = transfer(WriteMode::CancelOnInterrupt).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
 }
 
 #[test]
