@@ -85,6 +85,23 @@ fn size() {
     assert!(!directory.try_exists().unwrap());
 }
 
+#[cfg(unix)]
+#[test]
+fn size_escapes_control_characters_in_error_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty\n\x1b[31m.raw");
+    fs::write(&empty, b"").unwrap();
+
+    let output = run([OsStr::new("size"), empty.as_os_str()]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let expected = dir.path().join(r"empty\n\u{1b}[31m.raw");
+    assert_eq!(
+        output.stderr,
+        format!("{}: image is empty\n", expected.display()).as_bytes()
+    );
+}
+
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn flash_rejects_nonterminal_before_source_or_device_access() {
