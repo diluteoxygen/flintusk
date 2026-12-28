@@ -87,12 +87,17 @@ fn write_progress(out: &mut impl Write, p: Progress) -> io::Result<()> {
     out.flush()
 }
 
+fn require_terminals(stdin: bool, stderr: bool) -> io::Result<()> {
+    if !stdin || !stderr {
+        return Err(reject("flash requires a terminal on stdin and stderr"));
+    }
+    Ok(())
+}
+
 pub fn run(path: &Path, id: &OsStr) -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut out = io::stderr().lock();
-    if !input.is_terminal() || !out.is_terminal() {
-        return Err(reject("flash requires a terminal on stdin and stderr"));
-    }
+    require_terminals(input.is_terminal(), out.is_terminal())?;
     let id = id.to_str().ok_or_else(|| reject("invalid device ID"))?;
     let prepared = Prepared::new(path, id, &CANCEL)?;
     let bytes = prepared.bytes();
@@ -123,6 +128,19 @@ mod tests {
     use super::*;
     use flintusk_writer::Phase;
     use std::time::Duration;
+
+    #[test]
+    fn flash_requires_both_terminals() {
+        for (stdin, stderr) in [(false, false), (false, true), (true, false)] {
+            let error = require_terminals(stdin, stderr).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "flash requires a terminal on stdin and stderr"
+            );
+        }
+        require_terminals(true, true).unwrap();
+    }
 
     #[test]
     fn writing_reports_full_transfer_with_eta() {
