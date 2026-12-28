@@ -76,6 +76,27 @@ impl FullTargetPlan {
         self.zero_fill_bytes
     }
 
+    /// Extend the source hash with the planned zeros, preserving it on cancellation.
+    pub fn hash_zero_fill(
+        &self,
+        hash: &mut blake3::Hasher,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> io::Result<()> {
+        static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
+        let mut extended = hash.clone();
+        let mut remaining = self.zero_fill_bytes;
+        while remaining > 0 {
+            if cancelled() {
+                return Err(io::Error::new(ErrorKind::Interrupted, "cancelled"));
+            }
+            let length = remaining.min(ZEROS.len() as u64) as usize;
+            extended.update(&ZEROS[..length]);
+            remaining -= length as u64;
+        }
+        *hash = extended;
+        Ok(())
+    }
+
     pub fn target_bytes(&self) -> u64 {
         self.target_bytes
     }
@@ -167,6 +188,47 @@ mod tests {
         assert!(FullTargetPlan::new(&mut source, 65537, 4096).is_err());
         assert!(FullTargetPlan::new(&mut source, 40960, 4096).is_err());
         assert_eq!(source.position(), 7);
+    }
+
+    #[test]
+    fn zero_fill_digest_matches_full_target_bytes() {
+        let mut expanded = hybrid();
+        expanded.extend([0x7f; 512]);
+        for (bytes, target, alignment) in [
+            (vec![0x5a; 512], 512, 512),
+            (vec![0x5a; 511], 512, 512),
+            (vec![0x5a; 1025], 4096, 4096),
+            (expanded, 256 * 1024, 4096),
+        ] {
+            let plan = FullTargetPlan::new(&mut Cursor::new(&bytes), target, alignment).unwrap();
+            let mut hash = blake3::Hasher::new();
+            hash.update(&bytes);
+            plan.hash_zero_fill(&mut hash, || false).unwrap();
+
+            let mut fixture = bytes;
+            fixture.resize(target as usize, 0);
+            assert_eq!(hash.finalize(), blake3::hash(&fixture));
+        }
+    }
+
+    #[test]
+    fn zero_fill_digest_cancels_before_and_between_chunks() {
+        let bytes = hybrid();
+        let plan = FullTargetPlan::new(&mut Cursor::new(&bytes), 256 * 1024, 4096).unwrap();
+        for allowed_chunks in [0, 1] {
+            let mut hash = blake3::Hasher::new();
+            hash.update(&bytes);
+            let mut checks = 0;
+            let error = plan
+                .hash_zero_fill(&mut hash, || {
+                    checks += 1;
+                    checks > allowed_chunks
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Interrupted);
+            assert_eq!(checks, allowed_chunks + 1);
+            assert_eq!(hash.finalize(), blake3::hash(&bytes));
+        }
     }
 
     #[test]
