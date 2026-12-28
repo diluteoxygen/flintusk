@@ -29,10 +29,19 @@ fn hybrid() -> Vec<u8> {
     image
 }
 
+enum WriteMode {
+    Normal,
+    Fail,
+    FailAfterShortWrite,
+    Recover,
+}
+
 struct Target {
     file: File,
     device: Device,
     fail_at: Option<u64>,
+    short_write: bool,
+    final_writes: Vec<(u64, usize)>,
     read_bytes: usize,
 }
 
@@ -50,16 +59,17 @@ impl Read for Target {
 
 impl Write for Target {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if let Some(fail_at) = self.fail_at {
-            let position = self.file.stream_position()?;
-            if position == fail_at {
-                return Err(io::Error::new(io::ErrorKind::StorageFull, WRITE_ERROR));
-            }
-            if position == FINAL_CHUNK as u64 && fail_at == position + ALIGNMENT as u64 {
-                assert_eq!(buffer.len(), CHUNK);
-                self.file.write_all(&buffer[..ALIGNMENT])?;
-                return Ok(ALIGNMENT);
-            }
+        let position = self.file.stream_position()?;
+        if position >= FINAL_CHUNK as u64 {
+            self.final_writes.push((position, buffer.len()));
+        }
+        if self.fail_at == Some(position) {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, WRITE_ERROR));
+        }
+        if self.short_write && position == FINAL_CHUNK as u64 {
+            assert_eq!(buffer.len(), CHUNK);
+            self.file.write_all(&buffer[..ALIGNMENT])?;
+            return Ok(ALIGNMENT);
         }
         self.file.write(buffer)
     }
@@ -85,7 +95,12 @@ impl RawDevice for Target {
     }
 }
 
-fn transfer(fail_at: Option<u64>) -> io::Result<u64> {
+fn transfer(mode: WriteMode) -> io::Result<u64> {
+    let fail_at = match mode {
+        WriteMode::Fail => Some(FINAL_CHUNK as u64),
+        WriteMode::FailAfterShortWrite => Some((FINAL_CHUNK + ALIGNMENT) as u64),
+        WriteMode::Normal | WriteMode::Recover => None,
+    };
     let image = hybrid();
     let mut source = Cursor::new(&image);
     let plan = FullTargetPlan::new(&mut source, CAPACITY as u64, ALIGNMENT as u32).unwrap();
@@ -102,6 +117,8 @@ fn transfer(fail_at: Option<u64>) -> io::Result<u64> {
             unavailable: None,
         },
         fail_at,
+        short_write: matches!(mode, WriteMode::FailAfterShortWrite | WriteMode::Recover),
+        final_writes: Vec::new(),
         read_bytes: 0,
     };
     target.file.write_all(&vec![PREFILL; CAPACITY]).unwrap();
@@ -125,6 +142,15 @@ fn transfer(fail_at: Option<u64>) -> io::Result<u64> {
         },
     );
 
+    if matches!(mode, WriteMode::Recover) {
+        assert_eq!(
+            target.final_writes,
+            [
+                (FINAL_CHUNK as u64, CHUNK),
+                ((FINAL_CHUNK + ALIGNMENT) as u64, CHUNK - ALIGNMENT),
+            ]
+        );
+    }
     let end = fail_at.unwrap_or(CAPACITY as u64);
     let completed = if fail_at.is_some() {
         FINAL_CHUNK
@@ -146,19 +172,24 @@ fn transfer(fail_at: Option<u64>) -> io::Result<u64> {
 
 #[test]
 fn write_error_after_one_zero_fill_chunk_stops_before_verification() {
-    let error = transfer(Some(FINAL_CHUNK as u64)).unwrap_err();
+    let error = transfer(WriteMode::Fail).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::StorageFull);
     assert_eq!(error.to_string(), WRITE_ERROR);
 }
 
 #[test]
 fn aligned_short_write_in_final_zero_fill_chunk_propagates_storage_full() {
-    let error = transfer(Some((FINAL_CHUNK + ALIGNMENT) as u64)).unwrap_err();
+    let error = transfer(WriteMode::FailAfterShortWrite).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::StorageFull);
     assert_eq!(error.to_string(), WRITE_ERROR);
 }
 
 #[test]
+fn aligned_short_write_in_final_zero_fill_chunk_retries_remainder() {
+    assert_eq!(transfer(WriteMode::Recover).unwrap(), CAPACITY as u64);
+}
+
+#[test]
 fn successful_transfer_verifies_full_capacity() {
-    assert_eq!(transfer(None).unwrap(), CAPACITY as u64);
+    assert_eq!(transfer(WriteMode::Normal).unwrap(), CAPACITY as u64);
 }
