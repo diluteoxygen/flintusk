@@ -1,0 +1,142 @@
+#[path = "../../image/tests/support/iso.rs"]
+mod disc;
+
+use std::fs::File;
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::AtomicBool;
+
+use flintusk_core::Device;
+use flintusk_platform::RawDevice;
+use flintusk_writer::{FullTargetPlan, Options, Phase, write_image};
+
+const CHUNK: usize = 4 * 1024 * 1024;
+const CAPACITY: usize = 3 * CHUNK;
+const PREFILL: u8 = 0xa5;
+const WRITE_ERROR: &str = "injected zero-fill write error";
+
+fn hybrid() -> Vec<u8> {
+    let mut image = disc::iso(b"install", false);
+    image.resize(CHUNK, 0x5a);
+    let blocks = (CHUNK / 2048) as u32;
+    let volume_size = &mut image[16 * 2048 + 80..][..8];
+    volume_size[..4].copy_from_slice(&blocks.to_le_bytes());
+    volume_size[4..].copy_from_slice(&blocks.to_be_bytes());
+    image[450] = 0x17;
+    image[458..462].copy_from_slice(&((CHUNK / 512) as u32).to_le_bytes());
+    image[510..512].copy_from_slice(&[0x55, 0xaa]);
+    image
+}
+
+struct Target {
+    file: File,
+    device: Device,
+    fail_at: Option<u64>,
+    read_bytes: usize,
+}
+
+impl Read for Target {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        assert!(
+            self.fail_at.is_none(),
+            "verification started after a write error"
+        );
+        let count = self.file.read(buffer)?;
+        self.read_bytes += count;
+        Ok(count)
+    }
+}
+
+impl Write for Target {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if self.fail_at == Some(self.file.stream_position()?) {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, WRITE_ERROR));
+        }
+        self.file.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for Target {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
+impl RawDevice for Target {
+    fn device(&self) -> &Device {
+        &self.device
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+}
+
+fn transfer(fail_at: Option<u64>) -> io::Result<u64> {
+    let image = hybrid();
+    let mut source = Cursor::new(&image);
+    let plan = FullTargetPlan::new(&mut source, CAPACITY as u64, 4096).unwrap();
+    assert_eq!(plan.zero_fill_bytes(), (2 * CHUNK) as u64);
+    let mut target = Target {
+        file: tempfile::tempfile().unwrap(),
+        device: Device {
+            id: "fixture".into(),
+            label: "TEST".into(),
+            size_bytes: CAPACITY as u64,
+            removable: true,
+            system: false,
+            mounted: false,
+            unavailable: None,
+        },
+        fail_at,
+        read_bytes: 0,
+    };
+    target.file.write_all(&vec![PREFILL; CAPACITY]).unwrap();
+    let mut written = 0;
+    let mut verified = None;
+    let result = write_image(
+        plan.reader(source, || false),
+        &mut target,
+        Options {
+            expected_bytes: Some(plan.target_bytes()),
+            alignment: 4096,
+            queue_depth: 1,
+        },
+        &AtomicBool::new(false),
+        |event| {
+            assert_eq!(event.total, Some(CAPACITY as u64));
+            match event.phase {
+                Phase::Writing => written = event.bytes,
+                Phase::Verifying => verified = Some(event.bytes),
+            }
+        },
+    );
+
+    let end = fail_at.unwrap_or(CAPACITY as u64);
+    assert_eq!(written, end);
+    assert_eq!(verified, fail_at.is_none().then_some(CAPACITY as u64));
+    assert_eq!(target.read_bytes, verified.unwrap_or(0) as usize);
+    target.file.rewind().unwrap();
+    let mut stored = Vec::new();
+    target.file.read_to_end(&mut stored).unwrap();
+    assert_eq!(stored.len(), CAPACITY);
+    assert_eq!(stored[..CHUNK], image);
+    assert!(stored[CHUNK..end as usize].iter().all(|&byte| byte == 0));
+    assert!(stored[end as usize..].iter().all(|&byte| byte == PREFILL));
+    result
+}
+
+#[test]
+fn write_error_after_one_zero_fill_chunk_stops_before_verification() {
+    let error = transfer(Some((2 * CHUNK) as u64)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    assert_eq!(error.to_string(), WRITE_ERROR);
+}
+
+#[test]
+fn successful_transfer_verifies_full_capacity() {
+    assert_eq!(transfer(None).unwrap(), CAPACITY as u64);
+}
