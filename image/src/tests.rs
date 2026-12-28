@@ -68,6 +68,44 @@ fn reads_stored_and_deflated_zip_entries_one_byte_at_a_time() {
 }
 
 #[test]
+fn rejects_deflate_without_final_block_after_matching_zip_payload() {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("disk.iso", options).unwrap();
+    zip.write_all(b"flintusk").unwrap();
+    let mut bytes = zip.finish().unwrap().into_inner();
+
+    // Wrap the stored payload in one uncompressed DEFLATE block, preserving its CRC.
+    let data = 30 + "disk.iso".len();
+    let directory = data + 8;
+    bytes[8] = 8;
+    bytes[directory + 10] = 8;
+    bytes[18..22].copy_from_slice(&13u32.to_le_bytes());
+    bytes[directory + 20..directory + 24].copy_from_slice(&13u32.to_le_bytes());
+    let offset = bytes.len() - 6;
+    bytes[offset..offset + 4].copy_from_slice(&((directory + 5) as u32).to_le_bytes());
+    bytes.splice(data..data, [0, 8, 0, 0xf7, 0xff]);
+
+    for final_block in [0, 1] {
+        bytes[data] = final_block;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+        let mut reader = open(file.path()).unwrap();
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        let mut payload = [0; 8];
+        reader.read_exact(&mut payload).unwrap();
+        assert_eq!(&payload, b"flintusk");
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        let end = reader.read(&mut [0; 1]);
+        if final_block == 0 {
+            assert_eq!(end.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        } else {
+            assert_eq!(end.unwrap(), 0);
+        }
+    }
+}
+
+#[test]
 fn reads_raw_and_rejects_ambiguous_or_empty_input() {
     assert_eq!(unpack(b"raw").unwrap(), b"raw");
     assert!(unpack(b"").is_err());
