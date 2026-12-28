@@ -102,6 +102,58 @@ fn size_escapes_control_characters_in_error_paths() {
     );
 }
 
+#[test]
+fn mode_reports_source_path_and_reason_without_writing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.iso");
+    let missing_error = missing.metadata().unwrap_err();
+    assert_eq!(missing_error.kind(), std::io::ErrorKind::NotFound);
+    let missing_message = missing_error.to_string();
+    let mut malformed = vec![0; 16 * 2048];
+    malformed.extend_from_slice(b"\x01CD001");
+
+    for (name, expected, source, reason) in [
+        ("missing.iso", "missing.iso", None, missing_message.as_str()),
+        (
+            "empty.iso",
+            "empty.iso",
+            Some(&b""[..]),
+            "expected an ISO9660 image",
+        ),
+        (
+            "bad.iso",
+            "bad.iso",
+            Some(malformed.as_slice()),
+            "truncated ISO volume descriptor",
+        ),
+        #[cfg(unix)]
+        (
+            "bad\n\x1b[31m.iso",
+            r"bad\n\u{1b}[31m.iso",
+            Some(malformed.as_slice()),
+            "truncated ISO volume descriptor",
+        ),
+    ] {
+        let path = dir.path().join(name);
+        if let Some(bytes) = source {
+            fs::write(&path, bytes).unwrap();
+        }
+
+        let output = run([OsStr::new("mode"), path.as_os_str()]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            format!("{}: {reason}\n", dir.path().join(expected).display()).as_bytes()
+        );
+        if let Some(bytes) = source {
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
+
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn flash_rejects_nonterminal_before_source_or_device_access() {
