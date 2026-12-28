@@ -23,6 +23,9 @@ struct Target {
     synced: Cell<bool>,
     fail_sync: bool,
     fail_rewind: bool,
+    rewind_attempts: usize,
+    rewind_interruptions: usize,
+    cancel_on_interrupted_rewind: Option<Arc<AtomicBool>>,
     wrong_rewind_position: bool,
     wrong_offset: bool,
     truncate_after_sync: Option<u64>,
@@ -53,6 +56,9 @@ impl Target {
             synced: Cell::new(false),
             fail_sync: false,
             fail_rewind: false,
+            rewind_attempts: 0,
+            rewind_interruptions: 0,
+            cancel_on_interrupted_rewind: None,
             wrong_rewind_position: false,
             wrong_offset: false,
             truncate_after_sync: None,
@@ -118,12 +124,22 @@ impl Write for Target {
 impl Seek for Target {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.io_calls.set(self.io_calls.get() + 1);
-        if self.fail_rewind && self.synced.get() && pos == SeekFrom::Start(0) {
-            return Err(io::Error::other("rewind failed"));
+        if self.synced.get() && pos == SeekFrom::Start(0) {
+            self.rewind_attempts += 1;
+            if self.rewind_attempts <= self.rewind_interruptions {
+                if let Some(cancel) = &self.cancel_on_interrupted_rewind {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if self.fail_rewind {
+                return Err(io::Error::other("rewind failed"));
+            }
+            if self.wrong_rewind_position {
+                return self.file.seek(SeekFrom::Start(1));
+            }
         }
-        if self.wrong_offset
-            || (self.wrong_rewind_position && self.synced.get() && pos == SeekFrom::Start(0))
-        {
+        if self.wrong_offset {
             return self.file.seek(SeekFrom::Start(1));
         }
         self.file.seek(pos)
@@ -225,7 +241,7 @@ fn disconnect_after_short_write_preserves_error_and_skips_sync() {
     assert!(!target.synced.get());
     assert!(target.read_sizes.is_empty());
     target.disconnect_at = None;
-    assert_verified_retry(&mut target, &[0x55; 1024]);
+    assert_verified_write(&mut target, &[0x55; 1024]);
 }
 
 #[test]
@@ -279,7 +295,7 @@ fn worker_panic_is_a_transfer_error_and_retry_uses_fresh_queues() {
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Other);
     assert_eq!(target.file.metadata().unwrap().len(), 0);
-    assert_verified_retry(&mut target, b"ok");
+    assert_verified_write(&mut target, b"ok");
 }
 
 #[test]
@@ -548,7 +564,7 @@ fn sync_failure_skips_verification_and_allows_retry() {
     target.fail_sync = true;
     assert_verification_skipped(&mut target, data, "sync failed");
     target.fail_sync = false;
-    assert_verified_retry(&mut target, data);
+    assert_verified_write(&mut target, data);
 }
 
 #[test]
@@ -559,7 +575,7 @@ fn rewind_failure_after_sync_skips_verification_and_allows_retry() {
     assert_verification_skipped(&mut target, data, "rewind failed");
     assert!(target.synced.get());
     target.fail_rewind = false;
-    assert_verified_retry(&mut target, data);
+    assert_verified_write(&mut target, data);
 }
 
 #[test]
@@ -567,33 +583,61 @@ fn wrong_rewind_position_after_sync_skips_verification_and_allows_retry() {
     let data = b"abc";
     let mut target = Target::new(data.len() as u64);
     target.wrong_rewind_position = true;
-    let error = verification_failure(&mut target, data);
+    let error = verification_failure(&mut target, data, &AtomicBool::new(false));
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(target.synced.get());
     target.wrong_rewind_position = false;
-    assert_verified_retry(&mut target, data);
+    assert_verified_write(&mut target, data);
+}
+
+#[test]
+fn interrupted_rewind_after_sync_retries_and_verifies() {
+    let data = b"abc";
+    let mut target = Target::new(data.len() as u64);
+    target.rewind_interruptions = 1;
+    assert_verified_write(&mut target, data);
+    assert_eq!(target.rewind_attempts, 2);
+}
+
+#[test]
+fn persistent_rewind_interruption_stops_after_65_attempts() {
+    let data = b"abc";
+    let mut target = Target::new(data.len() as u64);
+    target.rewind_interruptions = usize::MAX;
+    let error = verification_failure(&mut target, data, &AtomicBool::new(false));
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(target.rewind_attempts, 65);
+}
+
+#[test]
+fn cancellation_during_interrupted_rewind_prevents_retry() {
+    let data = b"abc";
+    let mut target = Target::new(data.len() as u64);
+    let cancel = Arc::new(AtomicBool::new(false));
+    target.rewind_interruptions = 1;
+    target.cancel_on_interrupted_rewind = Some(cancel.clone());
+    let error = verification_failure(&mut target, data, &cancel);
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(cancel.load(Ordering::Relaxed));
+    assert_eq!(target.rewind_attempts, 1);
 }
 
 fn assert_verification_skipped(target: &mut Target, data: &[u8], message: &str) {
-    let error = verification_failure(target, data);
+    let error = verification_failure(target, data, &AtomicBool::new(false));
     assert_eq!(error.kind(), io::ErrorKind::Other);
     assert_eq!(error.to_string(), message);
 }
 
-fn verification_failure(target: &mut Target, data: &[u8]) -> io::Error {
-    let error = write_image(
-        data,
-        target,
-        Options::default(),
-        &AtomicBool::new(false),
-        |progress| assert_ne!(progress.phase, Phase::Verifying),
-    )
+fn verification_failure(target: &mut Target, data: &[u8], cancel: &AtomicBool) -> io::Error {
+    let error = write_image(data, target, Options::default(), cancel, |progress| {
+        assert_ne!(progress.phase, Phase::Verifying)
+    })
     .unwrap_err();
     assert!(target.read_sizes.is_empty());
     error
 }
 
-fn assert_verified_retry(target: &mut Target, data: &[u8]) {
+fn assert_verified_write(target: &mut Target, data: &[u8]) {
     let size = data.len() as u64;
     let mut verified = 0;
     let written = write_image(
