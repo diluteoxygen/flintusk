@@ -47,6 +47,18 @@ fn distinguishes_partitioned_images_from_plain_installers() {
     disc::add(&mut bytes, 18, b"DATA.BIN;1", 32, 2048, 0);
     check_mode(&bytes, Ok("hybrid\traw-copy"));
 
+    let mut broken = bytes.clone();
+    broken[18 * 2048] = 1;
+    check_mode(&broken, Err("invalid ISO directory record length"));
+    let mut unfinished = bytes.clone();
+    disc::add(&mut unfinished, 18, b"MORE.BIN;1", 34, 2048, 128);
+    check_mode(&unfinished, Err("incomplete ISO file section chain"));
+
+    let mut mismatched = bytes.clone();
+    disc::add(&mut mismatched, 18, b"OTHER.BIN;1", 34, 2048, 128);
+    disc::add(&mut mismatched, 18, b"OTHER.BIN;1", 36, 2048, 4);
+    check_mode(&mismatched, Err("incomplete ISO file section chain"));
+
     bytes[454..458].copy_from_slice(&u32::MAX.to_le_bytes());
     check_mode(&bytes, Err("MBR partition exceeds image size"));
 }

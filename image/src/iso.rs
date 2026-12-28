@@ -125,10 +125,28 @@ pub struct IsoEntry {
     pub is_dir: bool,
 }
 
-/// Validate the primary volume and root extent without interpreting files.
-/// A raw copy supports directory records that extraction cannot represent.
+/// Check the primary volume and root records without traversing subdirectories.
+/// Raw copying allows multi-extent files anywhere in the root directory.
 pub fn validate_iso_volume<R: Read + Seek>(source: &mut R) -> io::Result<()> {
-    crate::transfer::with_position(source, |source| parse_volume(source).map(|_| ()))
+    crate::transfer::with_position(source, |source| {
+        let (volume, root) = parse_volume(source)?;
+        let records = parse_directory_records(source, &root, volume, true)?;
+        for (index, (entry, flags)) in records.iter().enumerate() {
+            if flags & 0x80 != 0
+                && (entry.is_dir
+                    || entry.size_bytes == 0
+                    || !entry.size_bytes.is_multiple_of(SECTOR)
+                    || records.get(index + 1).is_none_or(|(next, next_flags)| {
+                        next.name != entry.name
+                            || next.size_bytes == 0
+                            || next_flags & 0x7f != flags & 0x7f
+                    }))
+            {
+                return Err(invalid("incomplete ISO file section chain"));
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Read the primary ISO9660 root directory, preserving ISO identifiers (including
