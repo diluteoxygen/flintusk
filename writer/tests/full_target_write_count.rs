@@ -28,10 +28,17 @@ fn hybrid() -> Vec<u8> {
     image
 }
 
+#[derive(Clone, Copy)]
+enum Fault {
+    OversizedCount,
+    UnalignedShortWrite,
+}
+
 struct Target {
     file: File,
     device: Device,
-    inject_count: bool,
+    fault: Option<Fault>,
+    writes: usize,
     flushes: usize,
     syncs: Cell<usize>,
     read_bytes: usize,
@@ -39,17 +46,25 @@ struct Target {
 
 impl Write for Target {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if self.inject_count {
+        self.writes += 1;
+        if let Some(fault) = self.fault {
             let offset = self.file.stream_position()? as usize;
             if offset == FINAL_CHUNK {
                 assert_eq!(buffer.len(), CHUNK);
                 assert!(buffer.iter().all(|&byte| byte == 0));
-                self.file.write_all(&buffer[..ALIGNMENT])?;
-                return Ok(ALIGNMENT);
+                let count = match fault {
+                    Fault::OversizedCount => ALIGNMENT,
+                    Fault::UnalignedShortWrite => {
+                        self.fault = None;
+                        ALIGNMENT - 1
+                    }
+                };
+                self.file.write_all(&buffer[..count])?;
+                return Ok(count);
             }
             if offset == FINAL_CHUNK + ALIGNMENT {
                 assert_eq!(buffer.len(), CHUNK - ALIGNMENT);
-                self.inject_count = false;
+                self.fault = None;
                 return Ok(CHUNK);
             }
         }
@@ -91,6 +106,33 @@ impl RawDevice for Target {
 
 #[test]
 fn oversized_write_count_after_short_final_zero_fill_write_stops_before_verification() {
+    check_failure_and_retry(
+        Fault::OversizedCount,
+        ALIGNMENT,
+        4,
+        io::ErrorKind::InvalidData,
+        "invalid write count",
+    );
+}
+
+#[test]
+fn unaligned_short_write_in_final_zero_fill_stops_before_verification() {
+    check_failure_and_retry(
+        Fault::UnalignedShortWrite,
+        4095,
+        3,
+        io::ErrorKind::Other,
+        "unaligned short write",
+    );
+}
+
+fn check_failure_and_retry(
+    fault: Fault,
+    partial_bytes: usize,
+    expected_writes: usize,
+    kind: io::ErrorKind,
+    message: &str,
+) {
     let image = hybrid();
     let mut source = Cursor::new(&image);
     let plan = FullTargetPlan::new(&mut source, CAPACITY as u64, ALIGNMENT as u32).unwrap();
@@ -106,7 +148,8 @@ fn oversized_write_count_after_short_final_zero_fill_write_stops_before_verifica
             mounted: false,
             unavailable: None,
         },
-        inject_count: true,
+        fault: Some(fault),
+        writes: 0,
         flushes: 0,
         syncs: Cell::new(0),
         read_bytes: 0,
@@ -136,9 +179,10 @@ fn oversized_write_count_after_short_final_zero_fill_write_stops_before_verifica
     let mut written = Vec::new();
     let mut verified = Vec::new();
     let error = transfer(&mut target, &mut written, &mut verified).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert_eq!(error.to_string(), "invalid write count");
-    assert!(!target.inject_count);
+    assert_eq!(error.kind(), kind);
+    assert_eq!(error.to_string(), message);
+    assert!(target.fault.is_none());
+    assert_eq!(target.writes, expected_writes);
     assert_eq!(written, [CHUNK as u64, FINAL_CHUNK as u64]);
     assert!(verified.is_empty());
     assert_eq!(target.flushes, 0);
@@ -150,16 +194,9 @@ fn oversized_write_count_after_short_final_zero_fill_write_stops_before_verifica
     target.file.read_to_end(&mut stored).unwrap();
     assert_eq!(stored.len(), CAPACITY);
     assert_eq!(stored[..CHUNK], image);
-    assert!(
-        stored[CHUNK..FINAL_CHUNK + ALIGNMENT]
-            .iter()
-            .all(|&byte| byte == 0)
-    );
-    assert!(
-        stored[FINAL_CHUNK + ALIGNMENT..]
-            .iter()
-            .all(|&byte| byte == 0xa5)
-    );
+    let end = FINAL_CHUNK + partial_bytes;
+    assert!(stored[CHUNK..end].iter().all(|&byte| byte == 0));
+    assert!(stored[end..].iter().all(|&byte| byte == 0xa5));
 
     written.clear();
     let bytes = transfer(&mut target, &mut written, &mut verified).unwrap();
