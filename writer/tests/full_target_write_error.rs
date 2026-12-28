@@ -37,6 +37,7 @@ enum WriteMode {
     FailAfterShortWrite,
     ZeroAfterShortWrite,
     InterruptAfterShortWrite,
+    PersistentlyInterruptedAfterShortWrite,
     CancelAfterShortWrite,
     CancelOnInterrupt,
     Recover,
@@ -77,10 +78,20 @@ impl Write for Target<'_> {
             let limit = match self.mode {
                 WriteMode::CancelAfterShortWrite => 1,
                 WriteMode::InterruptAfterShortWrite => 3,
+                WriteMode::PersistentlyInterruptedAfterShortWrite => 1 + 65,
                 _ => 2,
             };
             assert!(self.final_writes.len() < limit, "unexpected final write");
             self.final_writes.push((position, buffer.len()));
+            if matches!(self.mode, WriteMode::PersistentlyInterruptedAfterShortWrite)
+                && self.final_writes.len() > 1
+            {
+                let attempt = self.final_writes.len() - 1;
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    format!("zero-fill remainder interrupted on attempt {attempt}"),
+                ));
+            }
             if self.final_writes.len() == 2
                 && matches!(
                     self.mode,
@@ -142,6 +153,7 @@ fn transfer(mode: WriteMode) -> io::Result<u64> {
         WriteMode::Normal
         | WriteMode::Recover
         | WriteMode::InterruptAfterShortWrite
+        | WriteMode::PersistentlyInterruptedAfterShortWrite
         | WriteMode::CancelAfterShortWrite
         | WriteMode::CancelOnInterrupt => None,
     };
@@ -194,6 +206,9 @@ fn transfer(mode: WriteMode) -> io::Result<u64> {
     let remainder = ((FINAL_CHUNK + ALIGNMENT) as u64, CHUNK - ALIGNMENT);
     if matches!(mode, WriteMode::CancelAfterShortWrite) {
         assert_eq!(target.final_writes, [(FINAL_CHUNK as u64, CHUNK)]);
+    } else if matches!(mode, WriteMode::PersistentlyInterruptedAfterShortWrite) {
+        assert_eq!(target.final_writes[0], (FINAL_CHUNK as u64, CHUNK));
+        assert_eq!(target.final_writes[1..], [remainder; 65]);
     } else if matches!(mode, WriteMode::InterruptAfterShortWrite) {
         assert_eq!(
             target.final_writes,
@@ -210,7 +225,9 @@ fn transfer(mode: WriteMode) -> io::Result<u64> {
     }
     let end = if matches!(
         mode,
-        WriteMode::CancelAfterShortWrite | WriteMode::CancelOnInterrupt
+        WriteMode::CancelAfterShortWrite
+            | WriteMode::CancelOnInterrupt
+            | WriteMode::PersistentlyInterruptedAfterShortWrite
     ) {
         remainder.0
     } else {
@@ -271,6 +288,16 @@ fn interrupted_after_aligned_short_write_in_final_zero_fill_chunk_retries_remain
     assert_eq!(
         transfer(WriteMode::InterruptAfterShortWrite).unwrap(),
         CAPACITY as u64
+    );
+}
+
+#[test]
+fn persistent_interruptions_after_final_short_write_stop_at_retry_limit() {
+    let error = transfer(WriteMode::PersistentlyInterruptedAfterShortWrite).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(
+        error.to_string(),
+        "zero-fill remainder interrupted on attempt 65"
     );
 }
 
