@@ -31,7 +31,7 @@ struct Target {
     wrong_rewind_position: bool,
     wrong_offset: bool,
     truncate_after_sync: Option<u64>,
-    corrupt_read_at: Option<usize>,
+    corrupt_read_at: Option<u64>,
 }
 
 impl Target {
@@ -70,12 +70,13 @@ impl Target {
         }
     }
 
-    fn check_buffer(&mut self, buf: &[u8]) {
+    fn check_buffer(&mut self, buf: &[u8]) -> u64 {
         assert!(buf.as_ptr().addr().is_multiple_of(self.alignment));
         assert!(buf.len().is_multiple_of(self.alignment));
         let offset = self.file.stream_position().unwrap();
         assert!(offset.is_multiple_of(self.alignment as u64));
         assert!(offset + buf.len() as u64 <= self.info.size_bytes);
+        offset
     }
 
     fn copy(&mut self, data: &[u8], options: Options) -> io::Result<u64> {
@@ -87,15 +88,17 @@ impl Read for Target {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.io_calls.set(self.io_calls.get() + 1);
         assert!(self.synced.get());
-        self.check_buffer(buf);
+        let offset = self.check_buffer(buf);
         let limit = buf.len().min(self.read_limit);
         let count = self.file.read(&mut buf[..limit])?;
         self.read_sizes.push(count);
         if let Some((Phase::Verifying, cancel)) = &self.cancel_after_io {
             cancel.store(true, Ordering::Relaxed);
         }
-        if let Some(index) = self.corrupt_read_at.filter(|&index| index < count) {
-            buf[index] ^= 1;
+        if let Some(index) = self.corrupt_read_at.and_then(|at| at.checked_sub(offset))
+            && index < count as u64
+        {
+            buf[index as usize] ^= 1;
         }
         Ok(count)
     }
@@ -105,12 +108,11 @@ impl Write for Target {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.io_calls.set(self.io_calls.get() + 1);
         self.write_attempts += 1;
-        self.check_buffer(buf);
+        let offset = self.check_buffer(buf);
         self.synced.set(false);
         if std::mem::take(&mut self.interrupt_write) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let offset = self.file.stream_position()?;
         if self.oversized_write_at == Some(offset) {
             return Ok(buf.len() + self.alignment);
         }
@@ -721,6 +723,32 @@ fn readback_detects_corruption_in_alignment_padding() {
         ..Options::default()
     };
     let error = target.copy(b"abc", options).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "verification failed");
+}
+
+#[test]
+fn readback_detects_corruption_in_final_sector_after_full_chunk() {
+    let chunk = 4 << 20;
+    let sector = 512;
+    let mut data = vec![0x55; chunk];
+    data.resize(chunk + sector, 0);
+    let size = data.len() as u64;
+    let mut target = Target::new(size);
+    target.alignment = sector;
+    let options = Options {
+        expected_bytes: Some(size),
+        alignment: sector,
+        ..Options::default()
+    };
+
+    assert_eq!(target.copy(&data, options).unwrap(), size);
+    assert_eq!(target.read_sizes, [chunk, sector]);
+
+    target.read_sizes.clear();
+    target.corrupt_read_at = Some(size - 1);
+    let error = target.copy(&data, options).unwrap_err();
+    assert_eq!(target.read_sizes, [chunk, sector]);
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(error.to_string(), "verification failed");
 }
