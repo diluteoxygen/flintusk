@@ -2,9 +2,11 @@
 pub mod flash;
 mod media;
 mod pipeline;
+mod plan;
 pub mod workflow;
 pub use media::{MediaOperation, MediaOutcome};
 pub use pipeline::{Options, Phase, Progress, copy_hybrid_image, write_image};
+pub use plan::FullTargetPlan;
 
 use flintusk_core::{Device, Refusal};
 use flintusk_image::RawImage;
