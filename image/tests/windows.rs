@@ -412,6 +412,28 @@ fn fragmented_four_gib_plus_four_rejects_a_shadow_before_publication() {
 }
 
 #[test]
+fn recommends_larger_parts_only_when_the_default_cannot_fit_a_resource() {
+    use flintusk_image::recommend_install_mode;
+    assert_eq!(
+        recommend_install_mode(&mut large_iso(2048)).unwrap(),
+        InstallMode::Auto
+    );
+    let mut source = large_iso(2048);
+    // The first lookup record straddles the two installer extents.
+    let end = source.seek(SeekFrom::End(0)).unwrap();
+    let size = 3_900_000_000u64;
+    source.file = source
+        .file
+        .with_segment(end - 20, size.to_le_bytes().to_vec())
+        .with_segment(end - 12, 4096u64.to_le_bytes().to_vec())
+        .with_segment(end - 4, size.to_le_bytes()[..4].to_vec());
+    assert_eq!(
+        recommend_install_mode(&mut source).unwrap(),
+        InstallMode::Split(u64::from(u32::MAX))
+    );
+}
+
+#[test]
 fn auto_threshold_and_fragmented_lookup_above_four_gib() {
     let config = WindowsOptions::new([9; 16]);
     let fitting = plan_windows_media(&mut large_iso(2047), config).unwrap();

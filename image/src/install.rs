@@ -246,6 +246,23 @@ impl Prepared {
     }
 }
 
+/// Check the default installer plan first. Only retry a part-size failure,
+/// using the largest file FAT32 can store. No output is created.
+pub fn recommend_install_mode<R: Read + Seek>(source: &mut R) -> io::Result<InstallMode> {
+    // Planning needs a nonzero GUID but never serializes it.
+    let mut options = WindowsOptions::new([1; 16]);
+    match plan_windows_media(source, options) {
+        Ok(_) => return Ok(InstallMode::Auto),
+        Err(e)
+            if e.get_ref()
+                .is_some_and(|cause| cause.is::<crate::wim::PartLimit>()) => {}
+        Err(e) => return Err(e),
+    }
+    options.mode = InstallMode::Split(u64::from(u32::MAX));
+    plan_windows_media(source, options)?;
+    Ok(options.mode)
+}
+
 /// Read-only logical output inventory for a plain ISO. Hybrid images require
 /// explicit byte-copy mode. Does not examine a destination.
 /// Like installation, restores the outer ISO cursor on every return.

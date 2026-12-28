@@ -51,7 +51,7 @@ pub fn read_iso_tree<R: Read + Seek>(source: &mut R) -> io::Result<Vec<IsoTreeEn
                 source,
                 &pending.directory,
                 volume,
-                true,
+                super::RecordLayout::Sections,
                 Some(pending.parent),
             )?;
             count += records.len();

@@ -4,6 +4,21 @@ use std::ops::Range;
 
 pub(crate) mod output;
 
+#[derive(Debug)]
+pub(crate) struct PartLimit(&'static str);
+
+impl std::fmt::Display for PartLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PartLimit {}
+
+fn part_limit(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, PartLimit(message))
+}
+
 #[cfg(test)]
 #[path = "../tests/support/virtual_file.rs"]
 mod virtual_file;
@@ -526,7 +541,7 @@ fn plan_split<R: Read + Seek>(
             .ok_or_else(|| invalid("WIM part size overflows"))
     };
     if part_size(0)? > limit {
-        return Err(invalid("WIM part overhead exceeds size limit"));
+        return Err(part_limit("WIM part overhead exceeds size limit"));
     }
     let empty_part = || PartPlacement {
         covered_bytes: 0,
@@ -567,15 +582,15 @@ fn plan_split<R: Read + Seek>(
             .checked_add(LOOKUP_RECORD_SIZE as u64)
             .ok_or_else(|| invalid("WIM resource placement size overflows"))?;
         if part_size(cost)? > limit {
-            return Err(invalid("WIM resource exceeds part size limit"));
+            return Err(part_limit("WIM resource exceeds part size limit"));
         }
         let candidate = parts.last().unwrap().covered_bytes.checked_add(cost);
         if !candidate.is_some_and(|covered| part_size(covered).is_ok_and(|size| size <= limit)) {
             if placement.resource.flags & RESOURCE_METADATA != 0 {
-                return Err(invalid("WIM metadata exceeds first part size limit"));
+                return Err(part_limit("WIM metadata exceeds first part size limit"));
             }
             if parts.len() == usize::from(u16::MAX) {
-                return Err(invalid("too many WIM parts"));
+                return Err(part_limit("too many WIM parts"));
             }
             parts.push(empty_part());
         }
@@ -586,7 +601,7 @@ fn plan_split<R: Read + Seek>(
             .ok_or_else(|| invalid("WIM part size overflows"))?;
         part.resources.push(placement);
     }
-    let total_parts = u16::try_from(parts.len()).map_err(|_| invalid("too many WIM parts"))?;
+    let total_parts = u16::try_from(parts.len()).map_err(|_| part_limit("too many WIM parts"))?;
     parts
         .into_iter()
         .zip(1..=total_parts)
