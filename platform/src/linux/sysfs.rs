@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::Path,
@@ -67,6 +68,7 @@ fn inspect_with(
         removable,
         ..Status::default()
     };
+    let mut indices = HashSet::new();
     for entry in fs::read_dir(&disk)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
@@ -74,7 +76,8 @@ fn inspect_with(
         }
         if entry.path().join("partition").try_exists()? {
             let index = fs::read_to_string(entry.path().join("partition"))?;
-            if !matches!(index.trim_end().parse::<u32>(), Ok(1..)) {
+            let index = index.trim_end().parse::<u32>().map_err(|_| invalid())?;
+            if index == 0 || !indices.insert(index) {
                 return Err(invalid());
             }
             status
@@ -155,6 +158,43 @@ fn inspect_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partition_indices_must_be_unique() -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let disk = root.join("class/block/sdb");
+        fs::create_dir_all(disk.join("holders"))?;
+        fs::write(disk.join("removable"), "1\n")?;
+        fs::write(disk.join("dev"), "8:16\n")?;
+        for (name, dev) in [("sdb2", "8:18"), ("sdb1", "8:17")] {
+            let part = disk.join(name);
+            fs::create_dir_all(part.join("holders"))?;
+            fs::write(part.join("dev"), dev)?;
+            fs::write(part.join("partition"), "1\n")?;
+        }
+        fs::create_dir(root.join("self"))?;
+        fs::write(
+            root.join("self/mountinfo"),
+            "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n",
+        )?;
+        fs::write(root.join("swaps"), "Filename Type Size Used Priority\n")?;
+        let read = || inspect_with(root, root, "sdb", |_, _| Err(invalid()));
+        assert!(matches!(read(), Err(error) if error.kind() == io::ErrorKind::InvalidData));
+
+        fs::write(disk.join("sdb2/partition"), "2\n")?;
+        let status = read()?;
+        assert_eq!(status.partitions, ["sdb1", "sdb2"]);
+        assert_eq!(
+            status.numbers,
+            [
+                libc::makedev(8, 16),
+                libc::makedev(8, 17),
+                libc::makedev(8, 18)
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn inspect_disk_and_partition_users() -> io::Result<()> {
