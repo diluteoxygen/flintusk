@@ -2,6 +2,9 @@ use super::*;
 use crate::Phase;
 use std::cell::Cell;
 
+#[path = "../../../image/tests/support/iso.rs"]
+mod disc;
+
 struct Target {
     device: Device,
     file: File,
@@ -114,6 +117,64 @@ fn rejects_links_empty_files_and_disguised_archives() -> io::Result<()> {
     }
     fs::hard_link(&path, dir.path().join("copy.img"))?;
     rejected();
+    Ok(())
+}
+
+fn multi_extent_hybrid() -> Vec<u8> {
+    let mut bytes = disc::iso(b"wim", false);
+    bytes[510..512].copy_from_slice(&[0x55, 0xaa]);
+    bytes[450] = 0x17;
+    let sectors = (bytes.len() / 512) as u32;
+    bytes[458..462].copy_from_slice(&sectors.to_le_bytes());
+    disc::add(&mut bytes, 18, b"DATA.BIN;1", 30, 2048, 0x80);
+    disc::add(&mut bytes, 18, b"DATA.BIN;1", 32, 2048, 0);
+    bytes
+}
+
+#[test]
+fn accepts_hybrid_with_multi_extent_root_file() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("hybrid.iso");
+    let bytes = multi_extent_hybrid();
+    fs::write(&path, &bytes)?;
+    let source = Source::open(&path, &AtomicBool::new(false))?;
+    assert_eq!(source.stamp.bytes, bytes.len() as u64);
+    assert!(!source.gpt);
+    Ok(())
+}
+
+#[test]
+fn rejects_hybrid_with_wrong_extension_or_invalid_gpt() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("hybrid.iso");
+    let mut bytes = multi_extent_hybrid();
+    let cancel = AtomicBool::new(false);
+    let wrong_extension = path.with_extension("bin");
+    fs::write(&wrong_extension, &bytes)?;
+    let error = Source::open(&wrong_extension, &cancel).err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "expected a partitioned raw image or a hybrid ISO"
+    );
+
+    bytes[450] = 0xee;
+    bytes[454] = 1;
+    bytes[458] -= 1;
+    fs::write(&path, bytes)?;
+    let error = Source::open(&path, &cancel).err().unwrap();
+    assert_eq!(error.to_string(), "invalid GPT header");
+    Ok(())
+}
+
+#[test]
+fn rejects_hybrid_with_damaged_root() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("damaged.iso");
+    let mut bytes = multi_extent_hybrid();
+    bytes[18 * 2048] = 1;
+    fs::write(&path, bytes)?;
+    let error = Source::open(&path, &AtomicBool::new(false)).err().unwrap();
+    assert_eq!(error.to_string(), "invalid ISO directory record length");
     Ok(())
 }
 
