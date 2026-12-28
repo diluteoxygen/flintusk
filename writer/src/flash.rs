@@ -66,6 +66,12 @@ struct FileIdentity {
 fn windows_identity(file: &File) -> io::Result<FileIdentity> {
     use std::os::windows::io::{AsRawHandle, RawHandle};
 
+    #[cfg(test)]
+    if let Some(result) = tests::IDENTITY_QUERY.with_borrow(|query| query.as_ref().map(|f| f(file)))
+    {
+        return result;
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetFileInformationByHandleEx(

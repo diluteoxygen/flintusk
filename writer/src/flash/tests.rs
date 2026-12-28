@@ -6,6 +6,8 @@ struct Target {
     device: Device,
     file: File,
     independent: bool,
+    #[cfg(windows)]
+    writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     sectors: (u32, u32),
 }
 
@@ -17,6 +19,8 @@ impl Read for Target {
 
 impl Write for Target {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(windows)]
+        self.writes.fetch_add(1, Ordering::Relaxed);
         self.file.write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -65,6 +69,8 @@ fn target(file: &File) -> io::Result<Target> {
         device: device(),
         file: file.try_clone()?,
         independent: true,
+        #[cfg(windows)]
+        writes: Default::default(),
         sectors: (512, 4096),
     })
 }
@@ -254,6 +260,78 @@ fn windows_source_identity_checked_before_writing() -> io::Result<()> {
         } else {
             assert!(result.is_err());
             assert_eq!(output.metadata()?.len(), 0);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+thread_local! {
+    pub(super) static IDENTITY_QUERY: std::cell::RefCell<Option<IdentityQuery>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rechecks_reopened_volume_after_target_authorization() -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use std::rc::Rc;
+
+    struct ResetQuery;
+    impl Drop for ResetQuery {
+        fn drop(&mut self) {
+            IDENTITY_QUERY.set(None);
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("disk.img");
+    fs::write(&path, image())?;
+    let cancel = AtomicBool::new(false);
+    for replace in [false, true] {
+        let source = Source::open(&path, &cancel)?;
+        let retained = source.file.as_raw_handle();
+        let opened = Rc::new(Cell::new(false));
+        let authorized = Rc::clone(&opened);
+        // Override only the native query. Source::check must dispatch to windows_identity.
+        IDENTITY_QUERY.set(Some(Box::new(move |file| {
+            let changed = replace && authorized.get() && file.as_raw_handle() != retained;
+            Ok(FileIdentity {
+                volume: if changed { 7 | (1u64 << 63) } else { 7 },
+                id: [1; 16],
+            })
+        })));
+        let _reset = ResetQuery;
+        let mut output = tempfile::tempfile()?;
+        let raw = target(&output)?;
+        let writes = raw.writes.clone();
+        let result = execute(
+            source,
+            &device(),
+            "4096",
+            "USB A",
+            &cancel,
+            || {
+                opened.set(true);
+                Ok(raw)
+            },
+            |_| Ok(()),
+        );
+        assert!(opened.get());
+        if replace {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), "source identity changed or unavailable");
+            assert_eq!(writes.load(Ordering::Relaxed), 0);
+            assert_eq!(output.metadata()?.len(), 0);
+        } else {
+            assert_eq!(result?, 1024);
+            assert!(writes.load(Ordering::Relaxed) > 0);
+            output.rewind()?;
+            let mut bytes = Vec::new();
+            output.read_to_end(&mut bytes)?;
+            let mut expected = image().to_vec();
+            expected.resize(4096, 0);
+            assert_eq!(bytes, expected);
         }
     }
     Ok(())
