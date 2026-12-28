@@ -130,7 +130,13 @@ pub struct IsoEntry {
 pub fn validate_iso_volume<R: Read + Seek>(source: &mut R) -> io::Result<()> {
     crate::transfer::with_position(source, |source| {
         let (volume, root) = parse_volume(source)?;
-        let records = directory_records(source, &root, volume, RecordLayout::RawCopy, None)?;
+        let records = directory_records(
+            source,
+            &root,
+            volume,
+            RecordLayout::RawCopy,
+            Some(DirectoryExtent::from(&root)),
+        )?;
         for (index, (entry, flags)) in records.iter().enumerate() {
             if flags & 0x80 != 0
                 && (entry.is_dir
@@ -699,7 +705,7 @@ impl From<&IsoEntry> for DirectoryExtent {
     }
 }
 
-/// Supplying the actual parent enables strict tree validation. Legacy path
+/// Supplying the parent validates directory references. Legacy path
 /// lookups skip dot records without interpreting their directory references.
 fn directory_records<R: Read + Seek>(
     source: &mut R,
@@ -742,7 +748,7 @@ fn directory_records<R: Read + Seek>(
                 .get(..usize::from(length))
                 .ok_or_else(|| invalid("truncated ISO directory record"))?;
             let entry = parse_record(record, volume_size, layout)?;
-            if let Some(parent) = tree_parent {
+            if tree_parent.is_some() && layout != RecordLayout::RawCopy {
                 let end = 33 + usize::from(record[32]);
                 if record[1] != 0
                     || !matches!(record[25], 0 | 2 | 0x80)
@@ -753,6 +759,11 @@ fn directory_records<R: Read + Seek>(
                     return Err(invalid(
                         "unsupported ISO flags, attributes or system-use area",
                     ));
+                }
+            }
+            if let Some(parent) = tree_parent {
+                if matches!(entry.name.as_str(), "." | "..") && !entry.is_dir {
+                    return Err(invalid("invalid ISO root reference"));
                 }
                 if expect_parent {
                     if entry.name != ".." || DirectoryExtent::from(&entry) != parent {

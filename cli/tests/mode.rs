@@ -89,3 +89,25 @@ fn rejects_non_iso_missing_installer_and_bad_root_extent() {
     bytes[458] = 1;
     check_mode(&bytes, Err("ISO extent exceeds volume"));
 }
+
+#[test]
+fn hybrid_root_references_must_be_directories_pointing_to_the_root() {
+    let mut bytes = disc::iso(&fixture::wim(&[(2, 10)]), false);
+    bytes[510..512].copy_from_slice(&[0x55, 0xaa]);
+    bytes[450] = 0x17;
+    bytes[458] = 1;
+    let root = 18 * 2048;
+    bytes[root..root + 2048].fill(0);
+    disc::add(&mut bytes, 18, &[0], 18, 2048, 2);
+    disc::add(&mut bytes, 18, &[1], 18, 2048, 2);
+    check_mode(&bytes, Ok("hybrid\traw-copy"));
+    for start in [root, root + 34] {
+        let mut damaged = bytes.clone();
+        damaged[start + 25..start + 28].copy_from_slice(&[0, 1, 1]);
+        check_mode(&damaged, Err("invalid ISO root reference"));
+        let mut misplaced = bytes.clone();
+        misplaced[start + 2..start + 6].copy_from_slice(&19u32.to_le_bytes());
+        misplaced[start + 6..start + 10].copy_from_slice(&19u32.to_be_bytes());
+        check_mode(&misplaced, Err("directory reference"));
+    }
+}
