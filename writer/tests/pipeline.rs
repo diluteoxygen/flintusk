@@ -23,6 +23,7 @@ struct Target {
     synced: Cell<bool>,
     fail_sync: bool,
     fail_rewind: bool,
+    wrong_rewind_position: bool,
     wrong_offset: bool,
     truncate_after_sync: Option<u64>,
     corrupt_read_at: Option<usize>,
@@ -52,6 +53,7 @@ impl Target {
             synced: Cell::new(false),
             fail_sync: false,
             fail_rewind: false,
+            wrong_rewind_position: false,
             wrong_offset: false,
             truncate_after_sync: None,
             corrupt_read_at: None,
@@ -119,7 +121,9 @@ impl Seek for Target {
         if self.fail_rewind && self.synced.get() && pos == SeekFrom::Start(0) {
             return Err(io::Error::other("rewind failed"));
         }
-        if self.wrong_offset {
+        if self.wrong_offset
+            || (self.wrong_rewind_position && self.synced.get() && pos == SeekFrom::Start(0))
+        {
             return self.file.seek(SeekFrom::Start(1));
         }
         self.file.seek(pos)
@@ -558,7 +562,25 @@ fn rewind_failure_after_sync_skips_verification_and_allows_retry() {
     assert_verified_retry(&mut target, data);
 }
 
+#[test]
+fn wrong_rewind_position_after_sync_skips_verification_and_allows_retry() {
+    let data = b"abc";
+    let mut target = Target::new(data.len() as u64);
+    target.wrong_rewind_position = true;
+    let error = verification_failure(&mut target, data);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(target.synced.get());
+    target.wrong_rewind_position = false;
+    assert_verified_retry(&mut target, data);
+}
+
 fn assert_verification_skipped(target: &mut Target, data: &[u8], message: &str) {
+    let error = verification_failure(target, data);
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(error.to_string(), message);
+}
+
+fn verification_failure(target: &mut Target, data: &[u8]) -> io::Error {
     let error = write_image(
         data,
         target,
@@ -567,9 +589,8 @@ fn assert_verification_skipped(target: &mut Target, data: &[u8], message: &str) 
         |progress| assert_ne!(progress.phase, Phase::Verifying),
     )
     .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::Other);
-    assert_eq!(error.to_string(), message);
     assert!(target.read_sizes.is_empty());
+    error
 }
 
 fn assert_verified_retry(target: &mut Target, data: &[u8]) {
