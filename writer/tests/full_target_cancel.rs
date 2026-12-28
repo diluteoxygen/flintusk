@@ -82,6 +82,58 @@ fn cancellation_before_eof_probe_withholds_final_chunk_and_padding() {
     }
 }
 
+struct CancelAtEof<'a> {
+    file: File,
+    eof: &'a Cell<bool>,
+}
+
+impl Read for CancelAtEof<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        assert!(!self.eof.get(), "source read after EOF");
+        assert!(!buffer.is_empty());
+        let count = self.file.read(buffer)?;
+        if count == 0 {
+            self.eof.set(true);
+        }
+        Ok(count)
+    }
+}
+
+#[test]
+fn cancellation_at_eof_withholds_mixed_source_and_padding_read() {
+    let image = hybrid();
+    let (file, plan) = fixture(&image, CHUNK);
+    let eof = Cell::new(false);
+    let source = CancelAtEof { file, eof: &eof };
+    let enabled = Cell::new(true);
+    let mut reader = plan.reader(source, || enabled.get() && eof.get());
+    let mut prefix = vec![0; image.len() - CHUNK];
+    reader.read_exact(&mut prefix).unwrap();
+    assert_eq!(prefix, image[..prefix.len()]);
+    assert!(!eof.get());
+
+    let mut final_chunk = vec![0xff; 2 * CHUNK];
+    let error = reader.read(&mut final_chunk).unwrap_err();
+    assert!(eof.get());
+    assert_eq!(error.to_string(), "cancelled");
+
+    enabled.set(false);
+    for _ in 0..2 {
+        assert!(reader.read(&mut final_chunk).is_err());
+    }
+
+    let (file, plan) = fixture(&image, CHUNK);
+    let mut control = plan.reader(file, || false);
+    control.read_exact(&mut prefix).unwrap();
+    final_chunk.fill(0xff);
+    assert_eq!(control.read(&mut final_chunk).unwrap(), 2 * CHUNK);
+    assert_eq!(control.read(&mut [0]).unwrap(), 0);
+    prefix.extend(final_chunk);
+    let mut expected = image.clone();
+    expected.resize(image.len() + CHUNK, 0);
+    assert_eq!(prefix, expected);
+}
+
 #[test]
 fn uncancelled_reader_returns_every_source_byte_and_zero_padding() {
     let image = hybrid();
