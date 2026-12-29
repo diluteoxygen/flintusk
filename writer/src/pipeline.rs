@@ -489,6 +489,42 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn fill_rejects_read_count_larger_than_remaining_slice() {
+        struct Reader {
+            calls: usize,
+        }
+
+        impl Read for Reader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                match self.calls {
+                    1 => {
+                        assert_eq!(buf.len(), 1024);
+                        buf[..512].fill(1);
+                        Ok(512)
+                    }
+                    2 => {
+                        assert_eq!(buf.len(), 512);
+                        Ok(1024)
+                    }
+                    _ => panic!("unexpected read"),
+                }
+            }
+        }
+
+        let mut reader = Reader { calls: 0 };
+        let result = fill(
+            &mut reader,
+            &mut [0; 1024],
+            512,
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(reader.calls, 2);
+    }
+
+    #[test]
     fn preflight_digest_includes_padding_and_rejects_same_size_mutations() {
         let mut image = [0; 512];
         image[..3].copy_from_slice(b"abc");
