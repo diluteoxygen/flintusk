@@ -109,6 +109,36 @@ impl RawDevice for Target {
 }
 
 #[test]
+fn cancelling_final_zero_fill_chunk_preserves_source_hash_for_retry() {
+    let mut image = hybrid();
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&image).unwrap();
+    file.rewind().unwrap();
+
+    let plan = FullTargetPlan::new(&mut file, CAPACITY as u64, 4096).unwrap();
+    assert_eq!(plan.zero_fill_bytes(), 72 * 1024);
+    let mut hash = blake3::Hasher::new();
+    io::copy(&mut file, &mut hash).unwrap();
+    let source_digest = blake3::hash(&image);
+    assert_eq!(hash.finalize(), source_digest);
+
+    let mut checks = 0;
+    let error = plan
+        .hash_zero_fill(&mut hash, || {
+            checks += 1;
+            checks == 2
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(checks, 2);
+    assert_eq!(hash.finalize(), source_digest);
+
+    plan.hash_zero_fill(&mut hash, || false).unwrap();
+    image.resize(CAPACITY, 0);
+    assert_eq!(hash.finalize(), blake3::hash(&image));
+}
+
+#[test]
 fn same_length_mutation_changes_full_target_digest_with_intact_padding() {
     let mut image = hybrid();
     let mut file = tempfile::tempfile().unwrap();
