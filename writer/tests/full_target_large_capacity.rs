@@ -37,15 +37,26 @@ fn hybrid() -> Vec<u8> {
 
 #[test]
 fn streams_and_cancels_zero_fill_above_four_gib() {
+    check_large_plan(CAPACITY, (1_u64 << 32) + 56 * 1024);
+}
+
+#[test]
+fn streams_and_cancels_zero_fill_at_and_above_two_tib() {
+    const TWO_TIB: u64 = 1 << 41;
+    check_large_plan(TWO_TIB, TWO_TIB - 40 * 1024);
+    check_large_plan(TWO_TIB + 4096, TWO_TIB - 36 * 1024);
+}
+
+fn check_large_plan(capacity: u64, expected_padding: u64) {
     let image = hybrid();
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(&image).unwrap();
     file.rewind().unwrap();
 
-    let plan = FullTargetPlan::new(&mut file, CAPACITY, 4096).unwrap();
+    let plan = FullTargetPlan::new(&mut file, capacity, 4096).unwrap();
     assert_eq!(plan.source_bytes(), 40 * 1024);
-    assert_eq!(plan.zero_fill_bytes(), (1_u64 << 32) + 56 * 1024);
-    assert_eq!(plan.target_bytes(), CAPACITY);
+    assert_eq!(plan.zero_fill_bytes(), expected_padding);
+    assert_eq!(plan.target_bytes(), capacity);
 
     let mut hash = blake3::Hasher::new();
     hash.update(&image);
@@ -53,6 +64,7 @@ fn streams_and_cancels_zero_fill_above_four_gib() {
     let error = plan
         .hash_zero_fill(&mut hash, || {
             checks += 1;
+            assert!(checks <= 3);
             checks > 2
         })
         .unwrap_err();
@@ -65,10 +77,12 @@ fn streams_and_cancels_zero_fill_above_four_gib() {
     assert_eq!(reader.read(&mut buffer).unwrap(), CHUNK);
     assert_eq!(&buffer[..IMAGE_BYTES], image);
     assert!(buffer[IMAGE_BYTES..CHUNK].iter().all(|&byte| byte == 0));
+    assert!(buffer[CHUNK..].iter().all(|&byte| byte == 0xff));
 
     buffer.fill(0xff);
     assert_eq!(reader.read(&mut buffer).unwrap(), CHUNK);
     assert!(buffer[..CHUNK].iter().all(|&byte| byte == 0));
+    assert!(buffer[CHUNK..].iter().all(|&byte| byte == 0xff));
 }
 
 struct Target {
