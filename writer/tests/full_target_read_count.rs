@@ -132,3 +132,37 @@ fn honest_reader_returns_complete_padded_target() {
     reader.read_to_end(&mut output).unwrap();
     assert_eq!(output, expected);
 }
+
+struct FragmentedSource(File);
+
+impl Read for FragmentedSource {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let limit = buffer.len().min(511);
+        self.0.read(&mut buffer[..limit])
+    }
+}
+
+#[test]
+fn fragmented_source_returns_complete_padded_target_and_stable_eof() {
+    let (file, plan, mut expected) = fixture();
+    expected.extend_from_slice(&[0; CHUNK]);
+    let mut reader = plan.reader(FragmentedSource(file), || false);
+    let mut buffer = [0xff; CHUNK + 1];
+    let mut output = Vec::new();
+    loop {
+        let count = reader.read(&mut buffer).unwrap();
+        if count == 0 {
+            break;
+        }
+        output.extend_from_slice(&buffer[..count]);
+    }
+
+    assert_eq!(output.len(), IMAGE_BYTES + CHUNK);
+    assert_eq!(output[IMAGE_BYTES - 1], 0xa5);
+    assert_eq!(output[IMAGE_BYTES..], [0; CHUNK]);
+    assert_eq!(blake3::hash(&output), blake3::hash(&expected));
+    assert_eq!(output, expected);
+    for _ in 0..2 {
+        assert_eq!(reader.read(&mut buffer).unwrap(), 0);
+    }
+}
