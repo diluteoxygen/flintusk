@@ -4,7 +4,7 @@ mod disc;
 use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use flintusk_core::Device;
 use flintusk_platform::RawDevice;
@@ -15,11 +15,13 @@ const CAPACITY: usize = 128 * 1024;
 enum SeekFault {
     NonzeroOffset,
     PermissionDenied,
+    Cancel,
 }
 
-struct Target {
+struct Target<'a> {
     file: File,
     device: Device,
+    cancel: &'a AtomicBool,
     fault: Option<SeekFault>,
     writes: usize,
     flushes: usize,
@@ -27,7 +29,7 @@ struct Target {
     reads: usize,
 }
 
-impl Seek for Target {
+impl Seek for Target<'_> {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         if position == SeekFrom::Start(0) {
             match self.fault {
@@ -38,6 +40,11 @@ impl Seek for Target {
                         "initial seek denied",
                     ));
                 }
+                Some(SeekFault::Cancel) => {
+                    let offset = self.file.seek(position)?;
+                    self.cancel.store(true, Ordering::Relaxed);
+                    return Ok(offset);
+                }
                 None => {}
             }
         }
@@ -45,7 +52,7 @@ impl Seek for Target {
     }
 }
 
-impl Write for Target {
+impl Write for Target<'_> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         self.writes += 1;
         self.file.write(buffer)
@@ -57,14 +64,14 @@ impl Write for Target {
     }
 }
 
-impl Read for Target {
+impl Read for Target<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.reads += 1;
         self.file.read(buffer)
     }
 }
 
-impl RawDevice for Target {
+impl RawDevice for Target<'_> {
     fn device(&self) -> &Device {
         &self.device
     }
@@ -85,6 +92,11 @@ fn denied_initial_seek_preserves_full_target_and_allows_retry() {
     check_initial_seek(SeekFault::PermissionDenied);
 }
 
+#[test]
+fn cancellation_during_successful_initial_seek_preserves_full_target_and_allows_retry() {
+    check_initial_seek(SeekFault::Cancel);
+}
+
 fn check_initial_seek(fault: SeekFault) {
     let mut image = disc::iso(b"install", false);
     let sectors = (image.len() / 512) as u32;
@@ -100,8 +112,10 @@ fn check_initial_seek(fault: SeekFault) {
     let sentinel = vec![0xa5; CAPACITY];
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(&sentinel).unwrap();
+    let cancel = AtomicBool::new(false);
     let mut target = Target {
         file,
+        cancel: &cancel,
         device: Device {
             id: "fixture".into(),
             label: "TEST".into(),
@@ -118,7 +132,7 @@ fn check_initial_seek(fault: SeekFault) {
         reads: 0,
     };
 
-    let transfer = |target: &mut Target, verified: &mut Vec<u64>| {
+    let transfer = |target: &mut Target<'_>, verified: &mut Vec<u64>| {
         write_image(
             plan.reader(Cursor::new(&image), || false),
             target,
@@ -127,7 +141,7 @@ fn check_initial_seek(fault: SeekFault) {
                 alignment: 4096,
                 queue_depth: 1,
             },
-            &AtomicBool::new(false),
+            &cancel,
             |event| {
                 if matches!(event.phase, Phase::Verifying) {
                     verified.push(event.bytes);
@@ -149,6 +163,12 @@ fn check_initial_seek(fault: SeekFault) {
             assert_eq!(error.to_string(), "initial seek denied");
             assert_eq!(target.file.stream_position().unwrap(), CAPACITY as u64);
         }
+        SeekFault::Cancel => {
+            assert!(cancel.load(Ordering::Relaxed));
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert_eq!(error.to_string(), "cancelled");
+            assert_eq!(target.file.stream_position().unwrap(), 0);
+        }
     }
     assert_eq!(target.writes, 0);
     assert_eq!(target.flushes, 0);
@@ -161,6 +181,7 @@ fn check_initial_seek(fault: SeekFault) {
     assert_eq!(stored, sentinel);
 
     target.fault = None;
+    cancel.store(false, Ordering::Relaxed);
     assert_eq!(
         transfer(&mut target, &mut verified).unwrap(),
         CAPACITY as u64
