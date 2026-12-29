@@ -5,6 +5,7 @@ use flintusk_writer::FullTargetPlan;
 
 const ROOT_OFFSET: u64 = 18 * 2048;
 const ROOT_ERROR: &str = "injected ISO root read failure";
+const BACKUP_ERROR: &str = "injected backup GPT signature read failure";
 const RESTORE_ERROR: &str = "injected source position restore failure";
 const IMAGE_BYTES: usize = 20 * 2048;
 const POSITION: u64 = 123;
@@ -29,21 +30,25 @@ fn hybrid() -> Vec<u8> {
     bytes
 }
 
-struct RootReadFailure(File);
+struct ReadFailure {
+    file: File,
+    offsets: std::ops::Range<u64>,
+    message: &'static str,
+}
 
-impl Read for RootReadFailure {
+impl Read for ReadFailure {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let offset = self.0.stream_position()?;
-        if !buffer.is_empty() && (ROOT_OFFSET..ROOT_OFFSET + 2048).contains(&offset) {
-            return Err(io::Error::other(ROOT_ERROR));
+        let offset = self.file.stream_position()?;
+        if !buffer.is_empty() && self.offsets.contains(&offset) {
+            return Err(io::Error::other(self.message));
         }
-        self.0.read(buffer)
+        self.file.read(buffer)
     }
 }
 
-impl Seek for RootReadFailure {
+impl Seek for ReadFailure {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.0.seek(position)
+        self.file.seek(position)
     }
 }
 
@@ -76,14 +81,35 @@ fn positioned_hybrid() -> File {
 
 #[test]
 fn expansion_propagates_iso_root_read_error_and_restores_position() {
-    let mut source = RootReadFailure(positioned_hybrid());
+    let mut source = ReadFailure {
+        file: positioned_hybrid(),
+        offsets: ROOT_OFFSET..ROOT_OFFSET + 2048,
+        message: ROOT_ERROR,
+    };
     let result = FullTargetPlan::new(&mut source, CAPACITY, 4096);
     assert_eq!(source.stream_position().unwrap(), POSITION);
     let error = result.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Other);
     assert_eq!(error.to_string(), ROOT_ERROR);
 
-    assert_expansion(&mut source.0);
+    assert_expansion(&mut source.file);
+}
+
+#[test]
+fn expansion_propagates_backup_gpt_read_error_and_restores_position() {
+    let backup_offset = IMAGE_BYTES as u64 - 512;
+    let mut source = ReadFailure {
+        file: positioned_hybrid(),
+        offsets: backup_offset..backup_offset + 8,
+        message: BACKUP_ERROR,
+    };
+    let result = FullTargetPlan::new(&mut source, CAPACITY, 4096);
+    assert_eq!(source.stream_position().unwrap(), POSITION);
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Other);
+    assert_eq!(error.to_string(), BACKUP_ERROR);
+
+    assert_expansion(&mut source.file);
 }
 
 #[test]
