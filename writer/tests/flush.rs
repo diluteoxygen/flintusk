@@ -14,6 +14,8 @@ struct Target<'a> {
     device: Device,
     cancel: &'a AtomicBool,
     flush_error: Option<ErrorKind>,
+    interrupt_sync: Cell<bool>,
+    synced: Cell<bool>,
     cancel_on_interrupt: bool,
     flushes: usize,
     syncs: Cell<usize>,
@@ -29,7 +31,7 @@ impl Target<'_> {
 
 impl Read for Target<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        assert_eq!(self.syncs.get(), 1);
+        assert!(self.synced.get());
         let count = self.file.read(buf)?;
         self.read_back.extend_from_slice(&buf[..count]);
         Ok(count)
@@ -57,6 +59,9 @@ impl Write for Target<'_> {
 
 impl Seek for Target<'_> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        if self.flushes > 0 {
+            assert!(self.synced.get());
+        }
         self.file.seek(pos)
     }
 }
@@ -67,12 +72,21 @@ impl RawDevice for Target<'_> {
     }
 
     fn sync_all(&self) -> io::Result<()> {
+        assert!(self.flushes > 0);
         self.syncs.set(self.syncs.get() + 1);
-        self.file.sync_all()
+        if self.interrupt_sync.replace(false) {
+            if self.cancel_on_interrupt {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            return Err(ErrorKind::Interrupted.into());
+        }
+        self.file.sync_all()?;
+        self.synced.set(true);
+        Ok(())
     }
 }
 
-fn target(cancel: &AtomicBool, error: ErrorKind) -> Target<'_> {
+fn target(cancel: &AtomicBool, flush_error: Option<ErrorKind>) -> Target<'_> {
     Target {
         file: tempfile::tempfile().unwrap(),
         device: Device {
@@ -85,7 +99,9 @@ fn target(cancel: &AtomicBool, error: ErrorKind) -> Target<'_> {
             removable: true,
         },
         cancel,
-        flush_error: Some(error),
+        flush_error,
+        interrupt_sync: Cell::new(false),
+        synced: Cell::new(false),
         cancel_on_interrupt: false,
         flushes: 0,
         syncs: Cell::new(0),
@@ -96,7 +112,7 @@ fn target(cancel: &AtomicBool, error: ErrorKind) -> Target<'_> {
 #[test]
 fn flush_failure_stops_before_sync_and_verification() {
     let cancel = AtomicBool::new(false);
-    let mut target = target(&cancel, ErrorKind::BrokenPipe);
+    let mut target = target(&cancel, Some(ErrorKind::BrokenPipe));
     assert_eq!(target.transfer().unwrap_err().kind(), ErrorKind::BrokenPipe);
     assert_eq!(target.flushes, 1);
     assert_eq!(target.syncs.get(), 0);
@@ -106,7 +122,7 @@ fn flush_failure_stops_before_sync_and_verification() {
 #[test]
 fn interrupted_flush_retries_before_sync_and_verification() {
     let cancel = AtomicBool::new(false);
-    let mut target = target(&cancel, ErrorKind::Interrupted);
+    let mut target = target(&cancel, Some(ErrorKind::Interrupted));
     assert_eq!(target.transfer().unwrap(), IMAGE.len() as u64);
     assert_eq!(target.flushes, 2);
     assert_eq!(target.syncs.get(), 1);
@@ -116,12 +132,37 @@ fn interrupted_flush_retries_before_sync_and_verification() {
 #[test]
 fn cancellation_stops_interrupted_flush_before_retry() {
     let cancel = AtomicBool::new(false);
-    let mut target = target(&cancel, ErrorKind::Interrupted);
+    let mut target = target(&cancel, Some(ErrorKind::Interrupted));
     target.cancel_on_interrupt = true;
     let error = target.transfer().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Interrupted);
     assert_eq!(error.to_string(), "cancelled");
     assert_eq!(target.flushes, 1);
     assert_eq!(target.syncs.get(), 0);
+    assert!(target.read_back.is_empty());
+}
+
+#[test]
+fn interrupted_sync_retries_before_verification() {
+    let cancel = AtomicBool::new(false);
+    let mut target = target(&cancel, None);
+    target.interrupt_sync.set(true);
+    assert_eq!(target.transfer().unwrap(), IMAGE.len() as u64);
+    assert_eq!(target.flushes, 1);
+    assert_eq!(target.syncs.get(), 2);
+    assert_eq!(target.read_back, IMAGE);
+}
+
+#[test]
+fn cancellation_stops_interrupted_sync_before_retry_and_verification() {
+    let cancel = AtomicBool::new(false);
+    let mut target = target(&cancel, None);
+    target.interrupt_sync.set(true);
+    target.cancel_on_interrupt = true;
+    let error = target.transfer().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Interrupted);
+    assert_eq!(error.to_string(), "cancelled");
+    assert_eq!(target.flushes, 1);
+    assert_eq!(target.syncs.get(), 1);
     assert!(target.read_back.is_empty());
 }
