@@ -18,6 +18,7 @@ enum SeekFault {
     Interrupted(usize),
     Recovering(usize),
     Cancel,
+    CancelInterrupted,
 }
 
 struct Target<'a> {
@@ -33,6 +34,10 @@ struct Target<'a> {
 
 impl Seek for Target<'_> {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        assert!(
+            !self.cancel.load(Ordering::Relaxed),
+            "seek after cancellation"
+        );
         if position == SeekFrom::Start(0) {
             match &mut self.fault {
                 Some(SeekFault::NonzeroOffset) => return self.file.seek(SeekFrom::Start(4096)),
@@ -60,6 +65,10 @@ impl Seek for Target<'_> {
                         io::ErrorKind::Interrupted,
                         format!("initial seek interrupted on attempt {attempts}"),
                     ));
+                }
+                Some(SeekFault::CancelInterrupted) => {
+                    self.cancel.store(true, Ordering::Relaxed);
+                    return Err(io::ErrorKind::Interrupted.into());
                 }
                 Some(SeekFault::Cancel) => {
                     let offset = self.file.seek(position)?;
@@ -127,6 +136,11 @@ fn initial_seek_succeeds_after_64_interruptions() {
 #[test]
 fn cancellation_during_successful_initial_seek_preserves_full_target_and_allows_retry() {
     check_initial_seek(SeekFault::Cancel);
+}
+
+#[test]
+fn cancellation_during_interrupted_initial_seek_preserves_full_target_and_allows_retry() {
+    check_initial_seek(SeekFault::CancelInterrupted);
 }
 
 fn check_initial_seek(fault: SeekFault) {
@@ -231,11 +245,16 @@ fn check_refusal(target: &mut Target<'_>, error: io::Error, sentinel: &[u8]) {
             assert_eq!(error.to_string(), "initial seek interrupted on attempt 65");
             assert_eq!(target.file.stream_position().unwrap(), CAPACITY as u64);
         }
-        SeekFault::Cancel => {
+        SeekFault::Cancel | SeekFault::CancelInterrupted => {
             assert!(target.cancel.load(Ordering::Relaxed));
             assert_eq!(error.kind(), io::ErrorKind::Interrupted);
             assert_eq!(error.to_string(), "cancelled");
-            assert_eq!(target.file.stream_position().unwrap(), 0);
+            let position = if matches!(target.fault, Some(SeekFault::CancelInterrupted)) {
+                CAPACITY as u64
+            } else {
+                0
+            };
+            assert_eq!(target.file.stream_position().unwrap(), position);
         }
     }
     assert_eq!(target.writes, 0);
