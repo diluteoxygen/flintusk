@@ -15,6 +15,7 @@ const CAPACITY: usize = 128 * 1024;
 enum SeekFault {
     NonzeroOffset,
     PermissionDenied,
+    Interrupted(usize),
     Cancel,
 }
 
@@ -32,12 +33,20 @@ struct Target<'a> {
 impl Seek for Target<'_> {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         if position == SeekFrom::Start(0) {
-            match self.fault {
+            match &mut self.fault {
                 Some(SeekFault::NonzeroOffset) => return self.file.seek(SeekFrom::Start(4096)),
                 Some(SeekFault::PermissionDenied) => {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "initial seek denied",
+                    ));
+                }
+                Some(SeekFault::Interrupted(attempts)) => {
+                    *attempts += 1;
+                    assert!(*attempts <= 65, "unexpected extra initial seek");
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        format!("initial seek interrupted on attempt {attempts}"),
                     ));
                 }
                 Some(SeekFault::Cancel) => {
@@ -90,6 +99,11 @@ fn nonzero_initial_seek_preserves_full_target_and_allows_retry() {
 #[test]
 fn denied_initial_seek_preserves_full_target_and_allows_retry() {
     check_initial_seek(SeekFault::PermissionDenied);
+}
+
+#[test]
+fn persistent_initial_seek_interruptions_preserve_full_target_and_allow_retry() {
+    check_initial_seek(SeekFault::Interrupted(0));
 }
 
 #[test]
@@ -161,6 +175,12 @@ fn check_initial_seek(fault: SeekFault) {
         SeekFault::PermissionDenied => {
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(error.to_string(), "initial seek denied");
+            assert_eq!(target.file.stream_position().unwrap(), CAPACITY as u64);
+        }
+        SeekFault::Interrupted(attempts) => {
+            assert_eq!(*attempts, 65);
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert_eq!(error.to_string(), "initial seek interrupted on attempt 65");
             assert_eq!(target.file.stream_position().unwrap(), CAPACITY as u64);
         }
         SeekFault::Cancel => {
