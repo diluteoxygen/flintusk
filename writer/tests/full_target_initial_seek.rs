@@ -16,6 +16,7 @@ enum SeekFault {
     NonzeroOffset,
     PermissionDenied,
     Interrupted(usize),
+    Recovering(usize),
     Cancel,
 }
 
@@ -41,6 +42,17 @@ impl Seek for Target<'_> {
                         "initial seek denied",
                     ));
                 }
+                Some(SeekFault::Recovering(attempts)) => {
+                    *attempts += 1;
+                    if *attempts <= 64 {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    assert_eq!(*attempts, 65);
+                    let offset = self.file.seek(position)?;
+                    assert_eq!(offset, 0);
+                    self.fault = None;
+                    return Ok(offset);
+                }
                 Some(SeekFault::Interrupted(attempts)) => {
                     *attempts += 1;
                     assert!(*attempts <= 65, "unexpected extra initial seek");
@@ -63,6 +75,7 @@ impl Seek for Target<'_> {
 
 impl Write for Target<'_> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        assert!(self.fault.is_none(), "write before successful initial seek");
         self.writes += 1;
         self.file.write(buffer)
     }
@@ -107,6 +120,11 @@ fn persistent_initial_seek_interruptions_preserve_full_target_and_allow_retry() 
 }
 
 #[test]
+fn initial_seek_succeeds_after_64_interruptions() {
+    check_initial_seek(SeekFault::Recovering(0));
+}
+
+#[test]
 fn cancellation_during_successful_initial_seek_preserves_full_target_and_allows_retry() {
     check_initial_seek(SeekFault::Cancel);
 }
@@ -146,7 +164,8 @@ fn check_initial_seek(fault: SeekFault) {
         reads: 0,
     };
 
-    let transfer = |target: &mut Target<'_>, verified: &mut Vec<u64>| {
+    let mut written = Vec::new();
+    let mut transfer = |target: &mut Target<'_>, verified: &mut Vec<u64>| {
         write_image(
             plan.reader(Cursor::new(&image), || false),
             target,
@@ -157,16 +176,45 @@ fn check_initial_seek(fault: SeekFault) {
             },
             &cancel,
             |event| {
-                if matches!(event.phase, Phase::Verifying) {
-                    verified.push(event.bytes);
+                assert_eq!(event.total, Some(CAPACITY as u64));
+                match event.phase {
+                    Phase::Writing => written.push(event.bytes),
+                    Phase::Verifying => verified.push(event.bytes),
                 }
             },
         )
     };
 
     let mut verified = Vec::new();
-    let error = transfer(&mut target, &mut verified).unwrap_err();
+    if !matches!(target.fault, Some(SeekFault::Recovering(_))) {
+        let error = transfer(&mut target, &mut verified).unwrap_err();
+        check_refusal(&mut target, error, &sentinel);
+        assert!(verified.is_empty());
+        target.fault = None;
+        cancel.store(false, Ordering::Relaxed);
+    }
+    assert_eq!(
+        transfer(&mut target, &mut verified).unwrap(),
+        CAPACITY as u64
+    );
+    assert!(target.writes > 0);
+    assert_eq!(target.flushes, 1);
+    assert_eq!(target.syncs.get(), 1);
+    assert!(target.reads > 0);
+    assert_eq!(written.last(), Some(&(CAPACITY as u64)));
+    assert_eq!(verified.last(), Some(&(CAPACITY as u64)));
+    target.file.rewind().unwrap();
+    let mut stored = Vec::new();
+    target.file.read_to_end(&mut stored).unwrap();
+    assert_eq!(stored.len(), CAPACITY);
+    assert_eq!(stored[..image.len()], image);
+    assert!(stored[image.len()..].iter().all(|&byte| byte == 0));
+    assert_eq!(blake3::hash(&stored), expected.finalize());
+}
+
+fn check_refusal(target: &mut Target<'_>, error: io::Error, sentinel: &[u8]) {
     match target.fault.as_ref().unwrap() {
+        SeekFault::Recovering(_) => unreachable!(),
         SeekFault::NonzeroOffset => {
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert_eq!(error.to_string(), "failed to seek to start");
@@ -184,7 +232,7 @@ fn check_initial_seek(fault: SeekFault) {
             assert_eq!(target.file.stream_position().unwrap(), CAPACITY as u64);
         }
         SeekFault::Cancel => {
-            assert!(cancel.load(Ordering::Relaxed));
+            assert!(target.cancel.load(Ordering::Relaxed));
             assert_eq!(error.kind(), io::ErrorKind::Interrupted);
             assert_eq!(error.to_string(), "cancelled");
             assert_eq!(target.file.stream_position().unwrap(), 0);
@@ -194,28 +242,8 @@ fn check_initial_seek(fault: SeekFault) {
     assert_eq!(target.flushes, 0);
     assert_eq!(target.syncs.get(), 0);
     assert_eq!(target.reads, 0);
-    assert!(verified.is_empty());
     target.file.rewind().unwrap();
     let mut stored = Vec::new();
     target.file.read_to_end(&mut stored).unwrap();
     assert_eq!(stored, sentinel);
-
-    target.fault = None;
-    cancel.store(false, Ordering::Relaxed);
-    assert_eq!(
-        transfer(&mut target, &mut verified).unwrap(),
-        CAPACITY as u64
-    );
-    assert!(target.writes > 0);
-    assert_eq!(target.flushes, 1);
-    assert_eq!(target.syncs.get(), 1);
-    assert!(target.reads > 0);
-    assert_eq!(verified.last(), Some(&(CAPACITY as u64)));
-    target.file.rewind().unwrap();
-    stored.clear();
-    target.file.read_to_end(&mut stored).unwrap();
-    assert_eq!(stored.len(), CAPACITY);
-    assert_eq!(stored[..image.len()], image);
-    assert!(stored[image.len()..].iter().all(|&byte| byte == 0));
-    assert_eq!(blake3::hash(&stored), expected.finalize());
 }
