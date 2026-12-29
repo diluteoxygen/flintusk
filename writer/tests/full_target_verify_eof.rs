@@ -26,10 +26,16 @@ fn hybrid() -> Vec<u8> {
     image
 }
 
+#[derive(Clone, Copy)]
+enum Fault {
+    Eof,
+    Unaligned,
+}
+
 struct Target {
     file: File,
     device: Device,
-    inject_eof: bool,
+    fault: Option<Fault>,
     read_bytes: usize,
     final_reads: Vec<usize>,
 }
@@ -37,18 +43,28 @@ struct Target {
 impl Read for Target {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         assert_eq!(self.file.stream_position()?, self.read_bytes as u64);
-        let short_read = self.inject_eof && self.read_bytes == 2 * CHUNK;
-        if self.inject_eof && self.read_bytes >= 2 * CHUNK {
+        let mut limit = buffer.len();
+        if let Some(fault) = self.fault.filter(|_| self.read_bytes >= 2 * CHUNK) {
             self.final_reads.push(buffer.len());
-            if !short_read {
-                assert_eq!(self.read_bytes, 2 * CHUNK + ALIGNMENT);
-                return Ok(0);
-            }
+            limit = match fault {
+                Fault::Eof if self.read_bytes == 2 * CHUNK => ALIGNMENT,
+                Fault::Eof => {
+                    assert_eq!(self.read_bytes, 2 * CHUNK + ALIGNMENT);
+                    return Ok(0);
+                }
+                Fault::Unaligned => {
+                    assert_eq!(
+                        self.read_bytes,
+                        2 * CHUNK,
+                        "read after unaligned short read"
+                    );
+                    511
+                }
+            };
         }
-        let limit = if short_read { ALIGNMENT } else { buffer.len() };
         let count = self.file.read(&mut buffer[..limit])?;
-        if short_read {
-            assert_eq!(count, ALIGNMENT);
+        if self.fault.is_some() && self.read_bytes == 2 * CHUNK {
+            assert_eq!(count, limit);
             assert!(buffer[..count].iter().all(|&byte| byte == 0));
         }
         self.read_bytes += count;
@@ -84,6 +100,15 @@ impl RawDevice for Target {
 
 #[test]
 fn eof_after_aligned_short_read_in_final_zero_fill_allows_full_retry() {
+    verify_retry(Fault::Eof, ALIGNMENT);
+}
+
+#[test]
+fn unaligned_short_read_in_final_zero_fill_stops_verification_and_allows_full_retry() {
+    verify_retry(Fault::Unaligned, 512);
+}
+
+fn verify_retry(fault: Fault, alignment: usize) {
     let image = hybrid();
     let capacity = CAPACITY as u64;
     let mut target = Target {
@@ -97,18 +122,18 @@ fn eof_after_aligned_short_read_in_final_zero_fill_allows_full_retry() {
             mounted: false,
             unavailable: None,
         },
-        inject_eof: true,
+        fault: None,
         read_bytes: 0,
         final_reads: Vec::new(),
     };
     target.file.write_all(&vec![0xa5; CAPACITY]).unwrap();
     let progress = [CHUNK as u64, (2 * CHUNK) as u64, capacity];
-    for inject_eof in [true, false] {
-        target.inject_eof = inject_eof;
+    for attempt in [Some(fault), None] {
+        target.fault = attempt;
         target.read_bytes = 0;
         target.final_reads.clear();
         let mut source = Cursor::new(&image);
-        let plan = FullTargetPlan::new(&mut source, capacity, ALIGNMENT as u32).unwrap();
+        let plan = FullTargetPlan::new(&mut source, capacity, alignment as u32).unwrap();
         assert_eq!(plan.zero_fill_bytes(), (2 * CHUNK) as u64);
         let mut written = Vec::new();
         let mut verified = Vec::new();
@@ -117,7 +142,7 @@ fn eof_after_aligned_short_read_in_final_zero_fill_allows_full_retry() {
             &mut target,
             Options {
                 expected_bytes: Some(plan.target_bytes()),
-                alignment: ALIGNMENT,
+                alignment,
                 queue_depth: 1,
             },
             &AtomicBool::new(false),
@@ -131,15 +156,26 @@ fn eof_after_aligned_short_read_in_final_zero_fill_allows_full_retry() {
         );
 
         assert_eq!(written, progress);
-        if inject_eof {
-            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
-            assert_eq!(target.final_reads, [CHUNK, CHUNK - ALIGNMENT]);
-            assert_eq!(target.read_bytes, 2 * CHUNK + ALIGNMENT);
-            assert_eq!(verified, progress[..2]);
-        } else {
-            assert_eq!(result.unwrap(), capacity);
-            assert_eq!(target.read_bytes, CAPACITY);
-            assert_eq!(verified, progress);
+        match attempt {
+            Some(Fault::Eof) => {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                assert_eq!(target.final_reads, [CHUNK, CHUNK - ALIGNMENT]);
+                assert_eq!(target.read_bytes, 2 * CHUNK + ALIGNMENT);
+                assert_eq!(verified, progress[..2]);
+            }
+            Some(Fault::Unaligned) => {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::Other);
+                assert_eq!(error.to_string(), "unaligned short read");
+                assert_eq!(target.final_reads, [CHUNK]);
+                assert_eq!(target.read_bytes, 2 * CHUNK + 511);
+                assert_eq!(verified, progress[..2]);
+            }
+            None => {
+                assert_eq!(result.unwrap(), capacity);
+                assert_eq!(target.read_bytes, CAPACITY);
+                assert_eq!(verified, progress);
+            }
         }
         target.file.rewind().unwrap();
         let mut stored = Vec::new();
@@ -147,5 +183,10 @@ fn eof_after_aligned_short_read_in_final_zero_fill_allows_full_retry() {
         assert_eq!(stored.len(), CAPACITY);
         assert_eq!(stored[..CHUNK], image);
         assert!(stored[CHUNK..].iter().all(|&byte| byte == 0));
+        if attempt.is_none() {
+            let mut expected = image.clone();
+            expected.resize(CAPACITY, 0);
+            assert_eq!(blake3::hash(&stored), blake3::hash(&expected));
+        }
     }
 }
