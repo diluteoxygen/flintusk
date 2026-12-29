@@ -111,6 +111,42 @@ fn refuses_missing_ambiguous_or_changed_targets() {
 }
 
 #[test]
+fn refuses_duplicate_size_and_label_even_when_the_other_disk_is_unsafe() {
+    let other = Device {
+        id: "usb-2".into(),
+        ..drive()
+    };
+    for conflict in [
+        Device {
+            mounted: true,
+            ..other.clone()
+        },
+        Device {
+            removable: false,
+            ..other.clone()
+        },
+        Device {
+            system: true,
+            ..other.clone()
+        },
+        Device {
+            unavailable: Some(AccessError::InUse),
+            ..other
+        },
+    ] {
+        refused_at_either_check(&[drive(), conflict.clone()], ConfirmationError::Ambiguous);
+        refused_at_either_check(&[conflict, drive()], ConfirmationError::Ambiguous);
+
+        let remaining = [drive()];
+        let confirmed = confirm(&remaining).unwrap();
+        assert!(std::ptr::eq(
+            confirmed.recheck(&remaining).unwrap(),
+            &remaining[0]
+        ));
+    }
+}
+
+#[test]
 fn checks_safety_again_after_confirmation() {
     for disk in [
         Device {
