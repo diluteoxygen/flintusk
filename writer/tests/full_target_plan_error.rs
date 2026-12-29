@@ -6,6 +6,7 @@ use flintusk_writer::FullTargetPlan;
 const ROOT_OFFSET: u64 = 18 * 2048;
 const ROOT_ERROR: &str = "injected ISO root read failure";
 const BACKUP_ERROR: &str = "injected backup GPT signature read failure";
+const PARTIAL_BACKUP_ERROR: &str = "injected failure after four backup GPT signature bytes";
 const RESTORE_ERROR: &str = "injected source position restore failure";
 const IMAGE_BYTES: usize = 20 * 2048;
 const POSITION: u64 = 123;
@@ -32,6 +33,7 @@ fn hybrid() -> Vec<u8> {
 
 struct ReadFailure {
     file: File,
+    short_read_at: Option<u64>,
     offsets: std::ops::Range<u64>,
     message: &'static str,
 }
@@ -39,6 +41,10 @@ struct ReadFailure {
 impl Read for ReadFailure {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let offset = self.file.stream_position()?;
+        if self.short_read_at == Some(offset) {
+            let length = buffer.len().min(4);
+            return self.file.read(&mut buffer[..length]);
+        }
         if !buffer.is_empty() && self.offsets.contains(&offset) {
             return Err(io::Error::other(self.message));
         }
@@ -83,6 +89,7 @@ fn positioned_hybrid() -> File {
 fn expansion_propagates_iso_root_read_error_and_restores_position() {
     let mut source = ReadFailure {
         file: positioned_hybrid(),
+        short_read_at: None,
         offsets: ROOT_OFFSET..ROOT_OFFSET + 2048,
         message: ROOT_ERROR,
     };
@@ -100,6 +107,7 @@ fn expansion_propagates_backup_gpt_read_error_and_restores_position() {
     let backup_offset = IMAGE_BYTES as u64 - 512;
     let mut source = ReadFailure {
         file: positioned_hybrid(),
+        short_read_at: None,
         offsets: backup_offset..backup_offset + 8,
         message: BACKUP_ERROR,
     };
@@ -110,6 +118,26 @@ fn expansion_propagates_backup_gpt_read_error_and_restores_position() {
     assert_eq!(error.to_string(), BACKUP_ERROR);
 
     assert_expansion(&mut source.file);
+}
+
+#[test]
+fn expansion_propagates_partial_backup_gpt_read_error_and_restores_position() {
+    let backup_offset = IMAGE_BYTES as u64 - 512;
+    let mut source = ReadFailure {
+        file: positioned_hybrid(),
+        short_read_at: Some(backup_offset),
+        offsets: backup_offset + 4..backup_offset + 8,
+        message: PARTIAL_BACKUP_ERROR,
+    };
+    let result = FullTargetPlan::new(&mut source, CAPACITY, 4096);
+    assert_eq!(source.stream_position().unwrap(), POSITION);
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Other);
+    assert_eq!(error.to_string(), PARTIAL_BACKUP_ERROR);
+
+    source.short_read_at = None;
+    source.offsets = 0..0;
+    assert_expansion(&mut source);
 }
 
 #[test]
