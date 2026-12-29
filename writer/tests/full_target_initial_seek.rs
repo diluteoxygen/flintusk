@@ -12,10 +12,15 @@ use flintusk_writer::{FullTargetPlan, Options, Phase, write_image};
 
 const CAPACITY: usize = 128 * 1024;
 
+enum SeekFault {
+    NonzeroOffset,
+    PermissionDenied,
+}
+
 struct Target {
     file: File,
     device: Device,
-    misposition: bool,
+    fault: Option<SeekFault>,
     writes: usize,
     flushes: usize,
     syncs: Cell<usize>,
@@ -24,8 +29,17 @@ struct Target {
 
 impl Seek for Target {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        if self.misposition && position == SeekFrom::Start(0) {
-            return self.file.seek(SeekFrom::Start(4096));
+        if position == SeekFrom::Start(0) {
+            match self.fault {
+                Some(SeekFault::NonzeroOffset) => return self.file.seek(SeekFrom::Start(4096)),
+                Some(SeekFault::PermissionDenied) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "initial seek denied",
+                    ));
+                }
+                None => {}
+            }
         }
         self.file.seek(position)
     }
@@ -63,6 +77,15 @@ impl RawDevice for Target {
 
 #[test]
 fn nonzero_initial_seek_preserves_full_target_and_allows_retry() {
+    check_initial_seek(SeekFault::NonzeroOffset);
+}
+
+#[test]
+fn denied_initial_seek_preserves_full_target_and_allows_retry() {
+    check_initial_seek(SeekFault::PermissionDenied);
+}
+
+fn check_initial_seek(fault: SeekFault) {
     let mut image = disc::iso(b"install", false);
     let sectors = (image.len() / 512) as u32;
     image[450] = 0x17;
@@ -70,6 +93,9 @@ fn nonzero_initial_seek_preserves_full_target_and_allows_retry() {
     image[510..512].copy_from_slice(&[0x55, 0xaa]);
     let plan = FullTargetPlan::new(&mut Cursor::new(&image), CAPACITY as u64, 4096).unwrap();
     assert_eq!(plan.zero_fill_bytes(), 32 * 1024);
+    let mut expected = blake3::Hasher::new();
+    expected.update(&image);
+    plan.hash_zero_fill(&mut expected, || false).unwrap();
 
     let sentinel = vec![0xa5; CAPACITY];
     let mut file = tempfile::tempfile().unwrap();
@@ -85,7 +111,7 @@ fn nonzero_initial_seek_preserves_full_target_and_allows_retry() {
             mounted: false,
             unavailable: None,
         },
-        misposition: true,
+        fault: Some(fault),
         writes: 0,
         flushes: 0,
         syncs: Cell::new(0),
@@ -112,9 +138,18 @@ fn nonzero_initial_seek_preserves_full_target_and_allows_retry() {
 
     let mut verified = Vec::new();
     let error = transfer(&mut target, &mut verified).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert_eq!(error.to_string(), "failed to seek to start");
-    assert_eq!(target.file.stream_position().unwrap(), 4096);
+    match target.fault.as_ref().unwrap() {
+        SeekFault::NonzeroOffset => {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "failed to seek to start");
+            assert_eq!(target.file.stream_position().unwrap(), 4096);
+        }
+        SeekFault::PermissionDenied => {
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(error.to_string(), "initial seek denied");
+            assert_eq!(target.file.stream_position().unwrap(), CAPACITY as u64);
+        }
+    }
     assert_eq!(target.writes, 0);
     assert_eq!(target.flushes, 0);
     assert_eq!(target.syncs.get(), 0);
@@ -125,7 +160,7 @@ fn nonzero_initial_seek_preserves_full_target_and_allows_retry() {
     target.file.read_to_end(&mut stored).unwrap();
     assert_eq!(stored, sentinel);
 
-    target.misposition = false;
+    target.fault = None;
     assert_eq!(
         transfer(&mut target, &mut verified).unwrap(),
         CAPACITY as u64
@@ -141,4 +176,5 @@ fn nonzero_initial_seek_preserves_full_target_and_allows_retry() {
     assert_eq!(stored.len(), CAPACITY);
     assert_eq!(stored[..image.len()], image);
     assert!(stored[image.len()..].iter().all(|&byte| byte == 0));
+    assert_eq!(blake3::hash(&stored), expected.finalize());
 }
