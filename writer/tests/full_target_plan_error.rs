@@ -5,7 +5,10 @@ use flintusk_writer::FullTargetPlan;
 
 const ROOT_OFFSET: u64 = 18 * 2048;
 const ROOT_ERROR: &str = "injected ISO root read failure";
+const RESTORE_ERROR: &str = "injected source position restore failure";
 const IMAGE_BYTES: usize = 20 * 2048;
+const POSITION: u64 = 123;
+const CAPACITY: u64 = 64 * 1024;
 
 fn hybrid() -> Vec<u8> {
     let mut bytes = vec![0; IMAGE_BYTES];
@@ -44,25 +47,64 @@ impl Seek for RootReadFailure {
     }
 }
 
-#[test]
-fn expansion_propagates_iso_root_read_error_and_restores_position() {
-    const POSITION: u64 = 123;
-    const CAPACITY: u64 = 64 * 1024;
+struct RestoreFailure {
+    file: File,
+    fail_restore: bool,
+}
+
+impl Read for RestoreFailure {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buffer)
+    }
+}
+
+impl Seek for RestoreFailure {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        if self.fail_restore && position == SeekFrom::Start(POSITION) {
+            return Err(io::Error::other(RESTORE_ERROR));
+        }
+        self.file.seek(position)
+    }
+}
+
+fn positioned_hybrid() -> File {
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(&hybrid()).unwrap();
     file.seek(SeekFrom::Start(POSITION)).unwrap();
+    file
+}
 
-    let mut source = RootReadFailure(file);
+#[test]
+fn expansion_propagates_iso_root_read_error_and_restores_position() {
+    let mut source = RootReadFailure(positioned_hybrid());
     let result = FullTargetPlan::new(&mut source, CAPACITY, 4096);
     assert_eq!(source.stream_position().unwrap(), POSITION);
     let error = result.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Other);
     assert_eq!(error.to_string(), ROOT_ERROR);
 
-    let mut file = source.0;
-    let plan = FullTargetPlan::new(&mut file, CAPACITY, 4096).unwrap();
+    assert_expansion(&mut source.0);
+}
+
+#[test]
+fn expansion_rejects_plan_when_restoring_source_position_fails() {
+    let mut source = RestoreFailure {
+        file: positioned_hybrid(),
+        fail_restore: true,
+    };
+    let error = FullTargetPlan::new(&mut source, CAPACITY, 4096).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Other);
+    assert_eq!(error.to_string(), RESTORE_ERROR);
+
+    source.fail_restore = false;
+    source.seek(SeekFrom::Start(POSITION)).unwrap();
+    assert_expansion(&mut source);
+}
+
+fn assert_expansion(source: &mut (impl Read + Seek)) {
+    let plan = FullTargetPlan::new(source, CAPACITY, 4096).unwrap();
     assert_eq!(plan.source_bytes(), 40 * 1024);
     assert_eq!(plan.zero_fill_bytes(), 24 * 1024);
     assert_eq!(plan.target_bytes(), CAPACITY);
-    assert_eq!(file.stream_position().unwrap(), POSITION);
+    assert_eq!(source.stream_position().unwrap(), POSITION);
 }
